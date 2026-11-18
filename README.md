@@ -42,7 +42,7 @@ wasm-bindgen --target nodejs --out-dir pkg --out-name draft_io \
 | 首次原生编译 | **14 分 32 秒** |
 | 首次 wasm32 release 编译 | 约 15 分钟 |
 | 依赖数 | 51（`default-features = false` 已去掉 rayon） |
-| 探针 wasm 体积 | 0.5 MB（下界，见 bio 的调研文档） |
+| wasm 体积 | **3.7 MB**（真实实现）；0.5 MB 是只调两个读函数的探针下界 |
 
 > `acadrust` 是覆盖整套 DXF/DWG schema 的大 crate，编译慢是它的固有成本。
 > 因此刻意把依赖**隔离在本仓库**：bio 侧只依赖 `pkg/` 产物。
