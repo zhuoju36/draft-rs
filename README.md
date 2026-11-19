@@ -177,6 +177,22 @@ extend_ends(json)  // { targets, boundaries } → { splits, skipped }
 线段、圆、弧各一种基元，与求交共用同一套拆分。共线不算命中——
 延伸不能"接上一条重合的线"。
 
+### 场景会话（scene）
+
+同一张图纸连续做批量操作时，图元不必每次重传：
+
+```js
+const handle = scene_create(parcel)          // 解码一次，图元留在内核内存
+scene_break_at_intersections(handle)         // → DGR1
+scene_trim_outer(handle, targetIds, boundaryIds)   // → DGS1
+scene_extend_ends(handle, targetIds, boundaryIds)  // → DGS1
+scene_drop(handle)                           // 用完释放
+```
+
+- 句柄 0 无效；上限 32 个场景，超出淘汰最老的
+- 释放后再用会明确报错，不会静默给出空结果
+- 8,000 图元端到端 7.5ms（无状态通道 17.5ms）
+
 ### 为什么批量在 Rust、交互在 JS
 
 | | 交互式（bio 客户端 JS） | 批量（本 crate） |
