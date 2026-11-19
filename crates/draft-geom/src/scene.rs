@@ -8,12 +8,42 @@
 //! wasm 单线程，因此用 `thread_local + RefCell` 就够，不需要锁。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::constants::POINT_EPS;
 use crate::geom::entity::{prepare_selected, EntityIn};
-use crate::json::{break_entities, extend_ends_prepared, trim_outer_prepared};
+use crate::json::{break_entities, extend_ends_prepared, trim_outer_prepared, SplitOut};
 use crate::parcel::{decode_entities, encode_break, encode_splits};
+
+/// 服务端分配的图元 id 从高位起，与客户端自己的 nextId（从小到大）不相交。
+const SERVER_ID_BASE: u32 = 1_000_000_000;
+static NEXT_ID: AtomicU32 = AtomicU32::new(SERVER_ID_BASE);
+
+fn next_server_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 把操作结果应用回场景，并给每段分配**与服务端一致的 id**。
+///
+/// 客户端会采用这些 id 应用同样的替换，于是两边的图元集合保持一致——
+/// 场景因此在编辑后依然有效，下一次操作不必重新上传图元。
+fn apply_and_assign(entities: &mut Vec<EntityIn>, splits: &mut [SplitOut]) {
+    let removed: HashSet<u32> = splits.iter().map(|split| split.source_id).collect();
+    entities.retain(|entity| !removed.contains(&entity.id));
+    for split in splits.iter_mut() {
+        for piece in &mut split.pieces {
+            let id = next_server_id();
+            piece.id = Some(id);
+            entities.push(EntityIn {
+                id,
+                kind: piece.kind.clone(),
+                layer: piece.layer.clone(),
+                points: piece.points.clone(),
+            });
+        }
+    }
+}
 
 #[derive(Default)]
 struct Scenes {
@@ -58,12 +88,17 @@ pub fn drop(handle: u32) -> bool {
     SCENES.with(|scenes| scenes.borrow_mut().scenes.remove(&handle).is_some())
 }
 
-/// 在场景上求交 + 切分。
+/// 在场景上求交 + 切分（结果应用回场景）。
 pub fn break_at_intersections(handle: u32) -> Result<Vec<u8>, String> {
     SCENES.with(|scenes| {
-        let scenes = scenes.borrow();
-        let entities = scenes.get(handle)?;
-        Ok(encode_break(&break_entities(entities)))
+        let mut scenes = scenes.borrow_mut();
+        let entities = scenes
+            .scenes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))?;
+        let mut output = break_entities(entities);
+        apply_and_assign(entities, &mut output.splits);
+        Ok(encode_break(&output))
     })
 }
 
@@ -74,16 +109,18 @@ pub fn trim_outer(
     boundary_ids: &[u32],
 ) -> Result<Vec<u8>, String> {
     SCENES.with(|scenes| {
-        let scenes = scenes.borrow();
-        let entities = scenes.get(handle)?;
-        let (targets, skipped) = prepare_selected(entities, target_ids);
-        let (boundaries, _) = prepare_selected(entities, boundary_ids);
-        Ok(encode_splits(&trim_outer_prepared(
-            &targets,
-            &boundaries,
-            POINT_EPS,
-            skipped,
-        )))
+        let mut scenes = scenes.borrow_mut();
+        let entities = scenes
+            .scenes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))?;
+        let mut output = {
+            let (targets, skipped) = prepare_selected(entities, target_ids);
+            let (boundaries, _) = prepare_selected(entities, boundary_ids);
+            trim_outer_prepared(&targets, &boundaries, POINT_EPS, skipped)
+        };
+        apply_and_assign(entities, &mut output.splits);
+        Ok(encode_splits(&output))
     })
 }
 
@@ -94,15 +131,29 @@ pub fn extend_ends(
     boundary_ids: &[u32],
 ) -> Result<Vec<u8>, String> {
     SCENES.with(|scenes| {
-        let scenes = scenes.borrow();
-        let entities = scenes.get(handle)?;
-        let (targets, skipped) = prepare_selected(entities, target_ids);
-        let (boundaries, _) = prepare_selected(entities, boundary_ids);
-        Ok(encode_splits(&extend_ends_prepared(
-            &targets,
-            &boundaries,
-            skipped,
-        )))
+        let mut scenes = scenes.borrow_mut();
+        let entities = scenes
+            .scenes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))?;
+        let mut output = {
+            let (targets, skipped) = prepare_selected(entities, target_ids);
+            let (boundaries, _) = prepare_selected(entities, boundary_ids);
+            extend_ends_prepared(&targets, &boundaries, skipped)
+        };
+        apply_and_assign(entities, &mut output.splits);
+        Ok(encode_splits(&output))
+    })
+}
+
+/// 场景里的图元数量（诊断与测试用）。
+pub fn entity_count(handle: u32) -> Option<usize> {
+    SCENES.with(|scenes| {
+        scenes
+            .borrow()
+            .scenes
+            .get(&handle)
+            .map(|entities| entities.len())
     })
 }
 
@@ -130,12 +181,40 @@ mod tests {
     }
 
     #[test]
-    fn scene_break_matches_stateless() {
+    fn scene_break_assigns_ids_and_updates_scene() {
         let entities = sample();
         let handle = create(&encode_entities(&entities)).unwrap();
         let from_scene = break_at_intersections(handle).unwrap();
-        let stateless = encode_break(&break_entities(&entities));
-        assert_eq!(from_scene, stateless);
+        let decoded = crate::parcel::decode_break(&from_scene).unwrap();
+
+        // 两段都换了新 id，且从服务端 id 空间分配
+        let mut ids = Vec::new();
+        for piece in decoded.splits.iter().flat_map(|split| split.pieces.iter()) {
+            let id = piece.id.expect("场景结果必须带 id");
+            assert!(id >= SERVER_ID_BASE);
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "id 必须唯一");
+
+        // 场景被更新：两条线 → 四段
+        assert_eq!(entity_count(handle), Some(4));
+        assert!(drop(handle));
+    }
+
+    #[test]
+    fn scene_survives_operations() {
+        // 第一次打断之后场景仍可用（图元已同步），再次打断不会崩
+        let handle = create(&encode_entities(&sample())).unwrap();
+        let first: crate::json::BreakOutput =
+            crate::parcel::decode_break(&break_at_intersections(handle).unwrap()).unwrap();
+        assert_eq!(first.intersections, 1);
+        let second = break_at_intersections(handle).unwrap();
+        let decoded = crate::parcel::decode_break(&second).unwrap();
+        // 切点都在已有端点上，不会切出新段
+        assert_eq!(decoded.splits.len(), 0);
+        assert_eq!(entity_count(handle), Some(4));
         assert!(drop(handle));
     }
 

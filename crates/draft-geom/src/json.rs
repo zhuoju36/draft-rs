@@ -92,6 +92,9 @@ pub struct PieceOut {
     pub kind: String,
     pub layer: String,
     pub points: Vec<f64>,
+    /// 场景会话分配的新图元 id；无状态通道为 `None`（客户端自己分配）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +173,7 @@ fn split_entities(entities: &[EntityIn], cuts: &[Vec2], tolerance: f64) -> Split
                         kind: piece_kind.clone(),
                         layer: entity.layer.clone(),
                         points,
+                        id: None,
                     })
                     .collect(),
             }),
@@ -267,6 +271,7 @@ pub fn trim_outer_prepared(
                     kind: target.entity.kind.clone(),
                     layer: target.entity.layer.clone(),
                     points: piece,
+                    id: None,
                 }],
             }),
             None => skipped += 1,
@@ -317,6 +322,7 @@ pub fn extend_ends_prepared(
                     kind: target.entity.kind.clone(),
                     layer: target.entity.layer.clone(),
                     points,
+                    id: None,
                 }],
             }),
             None => skipped += 1,
