@@ -130,17 +130,28 @@ pub fn split_at_points_json(input: &str) -> Result<String, String> {
         .filter(|pair| pair.len() >= 2)
         .map(|pair| Vec2::new(pair[0], pair[1]))
         .collect();
-    // 按 x 排序，逐个图元用二分缩小候选切点：1000 图元 × 1000 切点
-    // 不再是 10^6 次投影，而是「图元数 × 落在其包围盒里的切点数」
-    cuts.sort_by(|left, right| left.x.total_cmp(&right.x));
+    sort_cuts(&mut cuts);
 
+    let output = split_entities(&parsed.entities, &cuts, tolerance);
+    serde_json::to_string(&output).map_err(|error| format!("序列化切分结果失败: {error}"))
+}
+
+/// 切点按 x 排序（切分时用二分缩小范围）。
+fn sort_cuts(cuts: &mut Vec<Vec2>) {
+    cuts.sort_by(|left, right| left.x.total_cmp(&right.x));
+}
+
+/// 按切点切分一批图元（`cuts` 必须已按 x 排序）。
+fn split_entities(entities: &[EntityIn], cuts: &[Vec2], tolerance: f64) -> SplitOutput {
     let mut splits = Vec::new();
     let mut skipped = 0usize;
-    for entity in &parsed.entities {
+    for entity in entities {
         let Some(bbox) = entity_bbox(entity) else {
             skipped += 1;
             continue;
         };
+        // 二分缩小候选切点：代价是「图元数 × 落在包围盒里的切点数」，
+        // 而不是图元数 × 全部切点数
         let low = cuts.partition_point(|cut| cut.x < bbox.min_x - tolerance);
         let high = cuts.partition_point(|cut| cut.x <= bbox.max_x + tolerance);
         // 圆切开之后是**弧**：段还是圆的"形状"不成立，kind 必须跟着变。
@@ -166,8 +177,7 @@ pub fn split_at_points_json(input: &str) -> Result<String, String> {
         }
     }
 
-    let output = SplitOutput { splits, skipped };
-    serde_json::to_string(&output).map_err(|error| format!("序列化切分结果失败: {error}"))
+    SplitOutput { splits, skipped }
 }
 
 // ───────────────────────────── 批量修剪 / 延伸 ─────────────────────────────
@@ -295,6 +305,55 @@ pub fn extend_ends_json(input: &str) -> Result<String, String> {
 
     let output = SplitOutput { splits, skipped };
     serde_json::to_string(&output).map_err(|error| format!("序列化延伸结果失败: {error}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakOutput {
+    pub splits: Vec<SplitOut>,
+    pub skipped: usize,
+    /// 找到的交点数（去重后）
+    pub intersections: usize,
+}
+
+/// 求交 + 在交点处切分：**一次调用**完成，省掉一整趟实体序列化。
+///
+/// 客户端原先要发两次请求（求交 → 切分），两次都要把全部图元编码一遍。
+/// 合并之后 Rust 内部直接复用交点，不再经过 JSON。
+///
+/// 输入 `{ "entities": [...], "tolerance"?: 1e-6 }`。
+pub fn break_at_intersections_json(input: &str) -> Result<String, String> {
+    let parsed: IntersectInput =
+        serde_json::from_str(input).map_err(|error| format!("解析求交输入失败: {error}"))?;
+    let tolerance = POINT_EPS;
+
+    let (prepared, skipped) = prepare(&parsed.entities);
+    let boxes: Vec<BBox> = prepared.iter().map(|item| item.bbox).collect();
+    let candidates = Sweep::build(&boxes).pairs();
+
+    let mut cuts: Vec<Vec2> = Vec::new();
+    for (left, right) in candidates {
+        let left_item = &prepared[left];
+        let right_item = &prepared[right];
+        cuts.extend(primitives_intersections(
+            &left_item.primitives,
+            &right_item.primitives,
+        ));
+    }
+    cuts.sort_by(|left, right| {
+        left.x
+            .total_cmp(&right.x)
+            .then(left.y.total_cmp(&right.y))
+    });
+    cuts.dedup_by(|left, right| left.distance_to(*right) <= POINT_EPS);
+    let intersections = cuts.len();
+
+    let output = BreakOutput {
+        splits: split_entities(&parsed.entities, &cuts, tolerance).splits,
+        skipped,
+        intersections,
+    };
+    serde_json::to_string(&output).map_err(|error| format!("序列化打断结果失败: {error}"))
 }
 
 #[derive(Deserialize)]

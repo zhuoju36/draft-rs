@@ -3,7 +3,8 @@
 use wasm_bindgen::prelude::*;
 
 use crate::json::{
-    extend_ends_json, intersections_json, split_at_points_json, trim_outer_json,
+    break_at_intersections_json, extend_ends_json, intersections_json, split_at_points_json,
+    trim_outer_json,
 };
 
 
@@ -31,6 +32,12 @@ pub fn trim_outer(json: &str) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn extend_ends(json: &str) -> Result<String, JsError> {
     extend_ends_json(json).map_err(|error| JsError::new(&error))
+}
+
+/// wasm：求交并切分（一次调用）。
+#[wasm_bindgen]
+pub fn break_at_intersections(json: &str) -> Result<String, JsError> {
+    break_at_intersections_json(json).map_err(|error| JsError::new(&error))
 }
 
 /// 内核版本（供 provenance 使用）。

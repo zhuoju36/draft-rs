@@ -121,6 +121,38 @@ fn main() {
         bench_intersections(&format!("网格 {size}x{size}"), &grid_scene(size, size));
     }
 
+    println!("\n── 求交+切分：组合命令 vs 两步（含一次完整序列化/反序列化） ──");
+    for size in [100usize, 200, 400] {
+        let entities = grid_scene(size, size);
+        let input = json!({ "entities": entities }).to_string();
+
+        let (combined, combined_ms, _) =
+            timed(|| draft_geom::break_at_intersections_json(&input).unwrap());
+
+        // 两步：求交 → 序列化 → 解析交点 → 切分
+        let (_, two_step_ms, _) = timed(|| {
+            let hits = draft_geom::intersections_json(&input).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&hits).unwrap();
+            let points: Vec<serde_json::Value> = parsed["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|point| json!([point["x"], point["y"]]))
+                .collect();
+            draft_geom::split_at_points_json(
+                &json!({ "entities": entities, "points": points }).to_string(),
+            )
+            .unwrap()
+        });
+
+        println!(
+            "{:<22} 图元 {:>5}  组合 {combined_ms:>7.2}ms  两步 {two_step_ms:>7.2}ms  输出 {:>5.2}MB",
+            format!("求交+切分 {size}x{size}"),
+            entities.len(),
+            combined.len() as f64 / 1e6,
+        );
+    }
+
     println!("\n── 批量修剪：targets = boundaries = N ──");
     for count in [200usize, 500, 1000] {
         bench_batch(&format!("修剪 {count}"), draft_geom::trim_outer_json, &parallel_scene(count));

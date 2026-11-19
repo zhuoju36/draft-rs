@@ -514,3 +514,62 @@ fn batch_operations_keep_other_entities_untouched() {
     assert_eq!(splits.len(), 1);
     assert!(splits.iter().all(|(id, _)| *id != 2 && *id != 3));
 }
+
+// ───────────────────── 求交 + 切分（组合命令） ─────────────────────
+
+#[test]
+fn break_at_intersections_matches_two_step() {
+    // 水平线 y=2 与两条对角线交于 (2,2)、(8,2)，加上两对角线自身的 (5,5)
+    let entities = json!([
+        line(1, [0.0, 0.0, 10.0, 10.0]),
+        line(2, [0.0, 10.0, 10.0, 0.0]),
+        line(3, [0.0, 2.0, 10.0, 2.0]),
+    ]);
+
+    let combined: Value = serde_json::from_str(
+        &draft_geom::break_at_intersections_json(&json!({ "entities": entities }).to_string()).unwrap(),
+    )
+    .unwrap();
+
+    let hits: Value = serde_json::from_str(
+        &draft_geom::intersections_json(&json!({ "entities": entities }).to_string()).unwrap(),
+    )
+    .unwrap();
+    let points: Vec<Value> = hits["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| json!([point["x"], point["y"]]))
+        .collect();
+    let two_step: Value = serde_json::from_str(
+        &draft_geom::split_at_points_json(
+            &json!({ "entities": entities, "points": points }).to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(combined["splits"], two_step["splits"], "组合命令必须与两步等价");
+    assert_eq!(
+        combined["intersections"].as_u64().unwrap() as usize,
+        hits["points"].as_array().unwrap().len()
+    );
+}
+
+#[test]
+fn break_at_intersections_dedupes_shared_points() {
+    // 三条线交于同一点：交点会被报告多次，切点去重后段数不应变多
+    let entities = json!([
+        line(1, [-5.0, 0.0, 5.0, 0.0]),
+        line(2, [0.0, -5.0, 0.0, 5.0]),
+        line(3, [-5.0, -5.0, 5.0, 5.0]),
+    ]);
+    let output: Value = serde_json::from_str(
+        &draft_geom::break_at_intersections_json(&json!({ "entities": entities }).to_string()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output["intersections"], 1, "同一交点只算一次");
+    let splits = output["splits"].as_array().unwrap();
+    assert_eq!(splits.len(), 3, "三条线都在交点处被切开");
+    assert!(splits.iter().all(|split| split["pieces"].as_array().unwrap().len() == 2));
+}

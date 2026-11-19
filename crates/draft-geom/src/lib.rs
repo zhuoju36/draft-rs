@@ -21,5 +21,8 @@ mod geom;
 mod json;
 mod wasm;
 
-pub use json::{extend_ends_json, intersections_json, split_at_points_json, trim_outer_json};
+pub use json::{
+    break_at_intersections_json, extend_ends_json, intersections_json, split_at_points_json,
+    trim_outer_json,
+};
 pub use wasm::*;
