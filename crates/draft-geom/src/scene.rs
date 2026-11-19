@@ -32,8 +32,14 @@ fn apply_and_assign(entities: &mut Vec<EntityIn>, splits: &mut [SplitOut]) {
     let removed: HashSet<u32> = splits.iter().map(|split| split.source_id).collect();
     entities.retain(|entity| !removed.contains(&entity.id));
     for split in splits.iter_mut() {
-        for piece in &mut split.pieces {
-            let id = next_server_id();
+        for (index, piece) in split.pieces.iter_mut().enumerate() {
+            // 第一段沿用原 id：修剪/打断之后它仍然是"同一个对象"，
+            // 客户端的选择集不会丢。其余段用服务端 id 空间分配。
+            let id = if index == 0 {
+                split.source_id
+            } else {
+                next_server_id()
+            };
             piece.id = Some(id);
             entities.push(EntityIn {
                 id,
@@ -187,12 +193,18 @@ mod tests {
         let from_scene = break_at_intersections(handle).unwrap();
         let decoded = crate::parcel::decode_break(&from_scene).unwrap();
 
-        // 两段都换了新 id，且从服务端 id 空间分配
+        // 每段都带 id；第一段沿用原 id，其余从服务端 id 空间分配
         let mut ids = Vec::new();
-        for piece in decoded.splits.iter().flat_map(|split| split.pieces.iter()) {
-            let id = piece.id.expect("场景结果必须带 id");
-            assert!(id >= SERVER_ID_BASE);
-            ids.push(id);
+        for split in &decoded.splits {
+            for (index, piece) in split.pieces.iter().enumerate() {
+                let id = piece.id.expect("场景结果必须带 id");
+                if index == 0 {
+                    assert_eq!(id, split.source_id, "第一段沿用原 id");
+                } else {
+                    assert!(id >= SERVER_ID_BASE, "其余段用服务端 id");
+                }
+                ids.push(id);
+            }
         }
         ids.sort_unstable();
         ids.dedup();
