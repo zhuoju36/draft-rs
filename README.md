@@ -49,7 +49,12 @@ wasm-bindgen --target nodejs --out-dir pkg --out-name draft_io \
 cargo build -p draft-geom --target wasm32-unknown-unknown --release
 wasm-bindgen --target nodejs --out-dir pkg-geom --out-name draft_geom \
   target/wasm32-unknown-unknown/release/draft_geom.wasm
+
+# 性能基准（原生，含分配计数）
+cargo run -p draft-geom --release --example bench
 ```
+
+性能梳理与重构计划见 [`docs/performance-refactor.md`](docs/performance-refactor.md)。
 
 ### 实测成本
 
