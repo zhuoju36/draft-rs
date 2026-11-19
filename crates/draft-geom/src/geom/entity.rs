@@ -142,3 +142,22 @@ pub fn prepare<'a>(entities: &'a [EntityIn]) -> (Vec<Prepared<'a>>, usize) {
     }
     (prepared, skipped)
 }
+
+/// 按 id 选出一批图元并预热（场景会话用）。
+pub fn prepare_selected<'a>(entities: &'a [EntityIn], ids: &[u32]) -> (Vec<Prepared<'a>>, usize) {
+    use std::collections::HashSet;
+
+    let wanted: HashSet<u32> = ids.iter().copied().collect();
+    let mut prepared = Vec::with_capacity(wanted.len());
+    let mut skipped = 0usize;
+    for entity in entities {
+        if !wanted.contains(&entity.id) {
+            continue;
+        }
+        match Prepared::new(entity) {
+            Some(item) => prepared.push(item),
+            None => skipped += 1,
+        }
+    }
+    (prepared, skipped)
+}

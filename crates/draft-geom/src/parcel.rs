@@ -26,10 +26,11 @@
 use std::collections::HashMap;
 
 use crate::geom::entity::EntityIn;
-use crate::json::{BreakOutput, PieceOut, SplitOut};
+use crate::json::{BreakOutput, PieceOut, SplitOut, SplitOutput};
 
 const INPUT_MAGIC: &[u8; 4] = b"DGP1";
 const OUTPUT_MAGIC: &[u8; 4] = b"DGR1";
+const SPLITS_MAGIC: &[u8; 4] = b"DGS1";
 const KIND_LINE: u8 = 0;
 const KIND_CIRCLE: u8 = 1;
 const KIND_ARC: u8 = 2;
@@ -357,6 +358,118 @@ pub fn decode_break(bytes: &[u8]) -> Result<BreakOutput, String> {
         skipped,
         intersections,
     })
+}
+
+/// 编码切分结果（修剪/延伸的会话输出）。
+///
+/// 与 `encode_break` 的差别是没有 `intersections` 字段——
+/// 修剪与延伸不产生交点计数。
+pub fn encode_splits(output: &SplitOutput) -> Vec<u8> {
+    let (layers, layer_index) = collect_layers(
+        output
+            .splits
+            .iter()
+            .flat_map(|split| split.pieces.iter())
+            .map(|piece| piece.layer.as_str()),
+    );
+
+    let mut coords: Vec<f64> = Vec::new();
+    let mut records: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for split in &output.splits {
+        for piece in &split.pieces {
+            let start = coords.len() as u32;
+            coords.extend_from_slice(&piece.points);
+            records.push((
+                kind_code(&piece.kind) as u32,
+                *layer_index.get(piece.layer.as_str()).unwrap_or(&0),
+                start,
+                piece.points.len() as u32,
+            ));
+        }
+    }
+
+    let mut writer = Writer::new();
+    writer.bytes.extend_from_slice(SPLITS_MAGIC);
+    writer.u32(output.skipped as u32);
+    writer.u32(output.splits.len() as u32);
+    writer.u32(layers.len() as u32);
+
+    for split in &output.splits {
+        writer.u32(split.source_id);
+        writer.u32(split.pieces.len() as u32);
+    }
+    for (kind, layer, start, count) in &records {
+        writer.u8(*kind as u8);
+        writer.u32(*layer);
+        writer.u32(*start);
+        writer.u32(*count);
+    }
+    for value in &coords {
+        writer.f64(*value);
+    }
+    for layer in &layers {
+        writer.string(layer);
+    }
+    writer.bytes
+}
+
+/// 解码切分结果。
+pub fn decode_splits(bytes: &[u8]) -> Result<SplitOutput, String> {
+    let mut reader = Reader::new(bytes);
+    let magic = reader.take(4)?;
+    if magic != SPLITS_MAGIC {
+        return Err("不是 DGS1 格式的切分结果".to_string());
+    }
+    let skipped = reader.u32()? as usize;
+    let split_count = reader.u32()? as usize;
+    let layer_count = reader.u32()? as usize;
+
+    let mut headers = Vec::with_capacity(split_count);
+    let mut total_pieces = 0usize;
+    for _ in 0..split_count {
+        let source_id = reader.u32()?;
+        let piece_count = reader.u32()? as usize;
+        total_pieces += piece_count;
+        headers.push((source_id, piece_count));
+    }
+
+    let mut records = Vec::with_capacity(total_pieces);
+    for _ in 0..total_pieces {
+        let kind = reader.u8()?;
+        let layer = reader.u32()? as usize;
+        let start = reader.u32()? as usize;
+        let count = reader.u32()? as usize;
+        records.push((kind, layer, start, count));
+    }
+
+    let max_coord = records.iter().map(|(_, _, start, count)| start + count).max().unwrap_or(0);
+    let mut coords = Vec::with_capacity(max_coord);
+    for _ in 0..max_coord {
+        coords.push(reader.f64()?);
+    }
+
+    let mut layers = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        layers.push(reader.string()?);
+    }
+
+    let mut splits = Vec::with_capacity(split_count);
+    let mut cursor = 0usize;
+    for (source_id, piece_count) in headers {
+        let mut pieces = Vec::with_capacity(piece_count);
+        for _ in 0..piece_count {
+            let (kind, layer, start, count) = records[cursor];
+            cursor += 1;
+            pieces.push(PieceOut {
+                kind: kind_name(kind as u8).to_string(),
+                layer: layers.get(layer).cloned().unwrap_or_else(|| "0".to_string()),
+                points: coords[start..start + count].to_vec(),
+            });
+        }
+        splits.push(SplitOut { source_id, pieces });
+    }
+
+    Ok(SplitOutput { splits, skipped })
 }
 
 #[cfg(test)]

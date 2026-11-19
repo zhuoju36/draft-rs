@@ -239,16 +239,27 @@ pub fn trim_outer_json(input: &str) -> Result<String, String> {
         POINT_EPS
     };
 
-    // 边界只拆一次、索引只建一次：目标再多也不重复这项成本
-    let (targets, target_skipped) = prepare(&parsed.targets);
+    let (targets, skipped) = prepare(&parsed.targets);
     let (boundaries, _) = prepare(&parsed.boundaries);
+    let output = trim_outer_prepared(&targets, &boundaries, tolerance, skipped);
+    serde_json::to_string(&output).map_err(|error| format!("序列化修剪结果失败: {error}"))
+}
+
+/// 修剪的核心（基于已预热的图元，JSON 与场景会话共用）。
+pub fn trim_outer_prepared(
+    targets: &[Prepared],
+    boundaries: &[Prepared],
+    tolerance: f64,
+    skipped: usize,
+) -> SplitOutput {
+    // 边界只拆一次、索引只建一次：目标再多也不重复这项成本
     let boxes: Vec<BBox> = boundaries.iter().map(|item| item.bbox).collect();
     let sweep = Sweep::build(&boxes);
 
     let mut splits = Vec::new();
-    let mut skipped = target_skipped;
-    for target in &targets {
-        let points = boundary_intersections(target, &boundaries, &sweep);
+    let mut skipped = skipped;
+    for target in targets {
+        let points = boundary_intersections(target, boundaries, &sweep);
         match trim_outer_piece(target.entity, &points, tolerance) {
             Some(piece) => splits.push(SplitOut {
                 source_id: target.entity.id,
@@ -262,8 +273,7 @@ pub fn trim_outer_json(input: &str) -> Result<String, String> {
         }
     }
 
-    let output = SplitOutput { splits, skipped };
-    serde_json::to_string(&output).map_err(|error| format!("序列化修剪结果失败: {error}"))
+    SplitOutput { splits, skipped }
 }
 
 /// 批量延伸：把每个目标图元的**两端**都延伸到最近的边界。
@@ -274,19 +284,29 @@ pub fn extend_ends_json(input: &str) -> Result<String, String> {
     let parsed: BatchInput =
         serde_json::from_str(input).map_err(|error| format!("解析延伸输入失败: {error}"))?;
 
-    let (targets, target_skipped) = prepare(&parsed.targets);
+    let (targets, skipped) = prepare(&parsed.targets);
     let (boundaries, _) = prepare(&parsed.boundaries);
+    let output = extend_ends_prepared(&targets, &boundaries, skipped);
+    serde_json::to_string(&output).map_err(|error| format!("序列化延伸结果失败: {error}"))
+}
+
+/// 延伸的核心（基于已预热的图元，JSON 与场景会话共用）。
+pub fn extend_ends_prepared(
+    targets: &[Prepared],
+    boundaries: &[Prepared],
+    skipped: usize,
+) -> SplitOutput {
     let boundary_boxes: Vec<BBox> = boundaries.iter().map(|item| item.bbox).collect();
     let index = BoundaryIndex::build(&boundary_boxes);
 
     let mut splits = Vec::new();
-    let mut skipped = target_skipped;
-    for target in &targets {
+    let mut skipped = skipped;
+    for target in targets {
         let points = &target.entity.points;
         let extended = match target.entity.kind.as_str() {
-            "line" if points.len() >= 4 => extend_line_ends(points, &boundaries, &index),
-            "polyline" if points.len() >= 4 => extend_polyline_ends(points, &boundaries, &index),
-            "arc" if points.len() >= 5 => extend_arc_ends(points, &boundaries, &index),
+            "line" if points.len() >= 4 => extend_line_ends(points, boundaries, &index),
+            "polyline" if points.len() >= 4 => extend_polyline_ends(points, boundaries, &index),
+            "arc" if points.len() >= 5 => extend_arc_ends(points, boundaries, &index),
             // 圆是闭合图元，没有"端"
             _ => None,
         };
@@ -303,8 +323,7 @@ pub fn extend_ends_json(input: &str) -> Result<String, String> {
         }
     }
 
-    let output = SplitOutput { splits, skipped };
-    serde_json::to_string(&output).map_err(|error| format!("序列化延伸结果失败: {error}"))
+    SplitOutput { splits, skipped }
 }
 
 #[derive(Serialize)]

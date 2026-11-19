@@ -48,6 +48,48 @@ pub fn break_at_intersections_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsError> {
     Ok(encode_break(&break_entities(&entities)))
 }
 
+// ── 场景会话：图元留在 wasm 内存里，后续调用只传句柄 ──
+
+/// wasm：建立场景（parcel 图元），返回句柄。
+#[wasm_bindgen]
+pub fn scene_create(bytes: &[u8]) -> Result<u32, JsError> {
+    crate::scene::create(bytes).map_err(|error| JsError::new(&error))
+}
+
+/// wasm：释放场景。
+#[wasm_bindgen]
+pub fn scene_drop(handle: u32) -> bool {
+    crate::scene::drop(handle)
+}
+
+/// wasm：在场景上求交 + 切分（返回 DGR1）。
+#[wasm_bindgen]
+pub fn scene_break_at_intersections(handle: u32) -> Result<Vec<u8>, JsError> {
+    crate::scene::break_at_intersections(handle).map_err(|error| JsError::new(&error))
+}
+
+/// wasm：在场景上批量修剪（返回 DGS1）。
+#[wasm_bindgen]
+pub fn scene_trim_outer(
+    handle: u32,
+    target_ids: &[u32],
+    boundary_ids: &[u32],
+) -> Result<Vec<u8>, JsError> {
+    crate::scene::trim_outer(handle, target_ids, boundary_ids)
+        .map_err(|error| JsError::new(&error))
+}
+
+/// wasm：在场景上批量延伸（返回 DGS1）。
+#[wasm_bindgen]
+pub fn scene_extend_ends(
+    handle: u32,
+    target_ids: &[u32],
+    boundary_ids: &[u32],
+) -> Result<Vec<u8>, JsError> {
+    crate::scene::extend_ends(handle, target_ids, boundary_ids)
+        .map_err(|error| JsError::new(&error))
+}
+
 /// 内核版本（供 provenance 使用）。
 #[wasm_bindgen]
 pub fn version() -> String {
