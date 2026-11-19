@@ -83,7 +83,19 @@ read_drawing(bytes, format) -> JSON
 **为什么返回 JSON 而不是 TypedArray**：最小实现阶段图元种类多、字段差异大，
 JSON 的接线成本远低于逐类型手写绑定。契约稳定后换编码不改接口形状。
 
-## 代码结构（draft-geom）
+## 代码结构
+
+### draft-io（格式解析）
+
+```
+src/
+├── lib.rs     门面
+├── read.rs    DXF/DWG → 扁平 JSON（layer / text 借用解析结果，不克隆）
+├── write.rs   扁平 JSON → DXF（同样借用输入）
+└── wasm.rs    绑定
+```
+
+### draft-geom（几何内核）
 
 ```
 src/
