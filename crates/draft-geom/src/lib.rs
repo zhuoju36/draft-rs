@@ -16,7 +16,12 @@
 //!
 //!  * **求交**：`n` 个图元两两求交，输出全部交点（带参与图元 id）；
 //!  * **切分**：按给定点把图元切开，**不删材料**——切出来的段拼回去就是原图；
-//!    两点之间删材料是交互式 BREAK 的事，不该由批量运算替用户决定。
+//!    两点之间删材料是交互式 BREAK 的事，不该由批量运算替用户决定；
+//!  * **批量修剪**：只保留最外侧两个交点之间的一段（剪掉两端伸出边界的部分）；
+//!  * **批量延伸**：两端沿射线 / 同圆延伸到最近的边界。
+//!
+//! 交互式的单点修剪/延伸在 bio 的客户端 JS 里：规模是"目标 × 边界"，
+//! 即时算完比跨 wasm 边界更直接；批量才需要剪枝与统一实现。
 //!
 //! 性能上先按包围盒剪枝：只有包围盒相交的图元对才做逐基元求交。
 //! 大规模图纸里绝大多数图元对在这步就被排除。
@@ -845,6 +850,327 @@ pub fn split_at_points_json(input: &str) -> Result<String, String> {
     serde_json::to_string(&output).map_err(|error| format!("序列化切分结果失败: {error}"))
 }
 
+// ───────────────────────────── 批量修剪 / 延伸 ─────────────────────────────
+
+/// 批量运算的输入：目标是"要动的图元"，边界是"剪刀/尺子"。
+#[derive(Deserialize)]
+struct BatchInput {
+    #[serde(default)]
+    targets: Vec<EntityIn>,
+    #[serde(default)]
+    boundaries: Vec<EntityIn>,
+    #[serde(default)]
+    tolerance: f64,
+}
+
+/// 一个图元与所有边界的交点（去重）。
+fn boundary_intersections(entity: &EntityIn, boundaries: &[EntityIn]) -> Vec<Vec2> {
+    let primitives = entity_primitives(entity);
+    let mut points: Vec<Vec2> = Vec::new();
+    for boundary in boundaries {
+        for boundary_primitive in entity_primitives(boundary) {
+            for primitive in &primitives {
+                for hit in primitive_intersections(primitive, &boundary_primitive) {
+                    if !points
+                        .iter()
+                        .any(|existing| existing.distance_to(hit) <= POINT_EPS)
+                    {
+                        points.push(hit);
+                    }
+                }
+            }
+        }
+    }
+    points
+}
+
+/// 剪掉两端伸出边界的部分：只保留**最外侧两个交点之间**的那一段。
+fn trim_outer_piece(entity: &EntityIn, points: &[Vec2], tolerance: f64) -> Option<Vec<f64>> {
+    let p = &entity.points;
+    match entity.kind.as_str() {
+        "line" if p.len() >= 4 => {
+            let params = segment_cut_params(p, points, tolerance);
+            if params.len() < 2 {
+                return None;
+            }
+            let a = Vec2::new(p[0], p[1]);
+            let b = Vec2::new(p[2], p[3]);
+            let start = lerp(a, b, params[0]);
+            let end = lerp(a, b, *params.last().unwrap());
+            Some(vec![start.x, start.y, end.x, end.y])
+        }
+        "polyline" if p.len() >= 4 => {
+            let params = polyline_cut_params(p, points, tolerance);
+            if params.len() < 2 {
+                return None;
+            }
+            let piece = slice_polyline(p, params[0], *params.last().unwrap());
+            (piece.len() >= 4).then_some(piece)
+        }
+        "arc" if p.len() >= 5 => {
+            let offsets = arc_cut_offsets(p, points, tolerance);
+            if offsets.len() < 2 {
+                return None;
+            }
+            Some(vec![
+                p[0],
+                p[1],
+                p[2],
+                normalize_angle(p[3] + offsets[0]),
+                normalize_angle(p[3] + *offsets.last().unwrap()),
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// 批量修剪：剪掉每个目标图元两端伸出边界的部分。
+///
+/// 输入 `{ "targets": [...], "boundaries": [...], "tolerance"?: 1e-6 }`，
+/// 输出与 `split_at_points` 同构：`{ "splits": [{ "sourceId", "pieces" }], "skipped" }`。
+///
+/// 圆是闭合图元，"两端"没有定义——用交互式修剪（按点）处理。
+pub fn trim_outer_json(input: &str) -> Result<String, String> {
+    let parsed: BatchInput =
+        serde_json::from_str(input).map_err(|error| format!("解析修剪输入失败: {error}"))?;
+    let tolerance = if parsed.tolerance > 0.0 {
+        parsed.tolerance
+    } else {
+        POINT_EPS
+    };
+
+    let mut splits = Vec::new();
+    let mut skipped = 0usize;
+    for target in &parsed.targets {
+        let points = boundary_intersections(target, &parsed.boundaries);
+        match trim_outer_piece(target, &points, tolerance) {
+            Some(piece) => splits.push(SplitOut {
+                source_id: target.id,
+                pieces: vec![PieceOut {
+                    kind: target.kind.clone(),
+                    layer: target.layer.clone(),
+                    points: piece,
+                }],
+            }),
+            None => skipped += 1,
+        }
+    }
+
+    let output = SplitOutput { splits, skipped };
+    serde_json::to_string(&output).map_err(|error| format!("序列化修剪结果失败: {error}"))
+}
+
+// ── 延伸：射线求交 ─────────────────────────────────────────────
+
+/// 射线 × 基元的交点（只保留射线正方向上的）。
+fn ray_hits(origin: Vec2, direction: Vec2, primitive: &Prim) -> Vec<(f64, Vec2)> {
+    let length_r = direction.x.hypot(direction.y);
+    if length_r < 1e-12 {
+        return Vec::new();
+    }
+
+    match primitive {
+        Prim::Segment { a, b } => {
+            let s = Vec2::new(b.x - a.x, b.y - a.y);
+            let length_s = s.x.hypot(s.y);
+            if length_s < 1e-12 {
+                return Vec::new();
+            }
+            let denom = direction.x * s.y - direction.y * s.x;
+            // 平行/共线：没有唯一交点，延伸不能"接上一条重合的线"
+            if denom.abs() <= 1e-12 * length_r * length_s {
+                return Vec::new();
+            }
+            let ac = Vec2::new(a.x - origin.x, a.y - origin.y);
+            let t = (ac.x * s.y - ac.y * s.x) / denom;
+            let u = (ac.x * direction.y - ac.y * direction.x) / denom;
+            if t <= 1e-9 || u < -1e-9 || u > 1.0 + 1e-9 {
+                return Vec::new();
+            }
+            vec![(t, Vec2::new(origin.x + t * direction.x, origin.y + t * direction.y))]
+        }
+        Prim::Circle { center, radius } | Prim::Arc { center, radius, .. } => {
+            let fx = origin.x - center.x;
+            let fy = origin.y - center.y;
+            let qa = direction.x * direction.x + direction.y * direction.y;
+            let qb = 2.0 * (fx * direction.x + fy * direction.y);
+            let qc = fx * fx + fy * fy - radius * radius;
+            let disc = qb * qb - 4.0 * qa * qc;
+            if disc < 0.0 {
+                return Vec::new();
+            }
+            let root = disc.max(0.0).sqrt();
+            let candidates: Vec<f64> = if root < 1e-12 {
+                vec![-qb / (2.0 * qa)]
+            } else {
+                vec![(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)]
+            };
+
+            let mut out = Vec::new();
+            for t in candidates {
+                if t <= 1e-9 {
+                    continue;
+                }
+                let point = Vec2::new(origin.x + t * direction.x, origin.y + t * direction.y);
+                if let Prim::Arc { .. } = primitive {
+                    if !point_on_curve(primitive, point) {
+                        continue;
+                    }
+                }
+                out.push((t, point));
+            }
+            out
+        }
+    }
+}
+
+/// 沿射线找最近的边界交点。
+fn nearest_ray_hit(origin: Vec2, direction: Vec2, boundaries: &[EntityIn]) -> Option<Vec2> {
+    let mut best: Option<(f64, Vec2)> = None;
+    for boundary in boundaries {
+        for primitive in entity_primitives(boundary) {
+            for (t, point) in ray_hits(origin, direction, &primitive) {
+                if best.map_or(true, |(best_t, _)| t < best_t) {
+                    best = Some((t, point));
+                }
+            }
+        }
+    }
+    best.map(|(_, point)| point)
+}
+
+/// 线段两端各自延伸到最近的边界（没有边界的端保持不动）。
+fn extend_line_ends(p: &[f64], boundaries: &[EntityIn]) -> Option<Vec<f64>> {
+    let start = Vec2::new(p[0], p[1]);
+    let end = Vec2::new(p[2], p[3]);
+    let mut new_start = start;
+    let mut new_end = end;
+    let mut changed = false;
+
+    if let Some(hit) = nearest_ray_hit(start, Vec2::new(start.x - end.x, start.y - end.y), boundaries) {
+        new_start = hit;
+        changed = true;
+    }
+    if let Some(hit) = nearest_ray_hit(end, Vec2::new(end.x - start.x, end.y - start.y), boundaries) {
+        new_end = hit;
+        changed = true;
+    }
+
+    changed.then_some(vec![new_start.x, new_start.y, new_end.x, new_end.y])
+}
+
+/// 多段线两端沿首/末段方向延伸。
+fn extend_polyline_ends(p: &[f64], boundaries: &[EntityIn]) -> Option<Vec<f64>> {
+    let count = vertex_count(p);
+    if count < 2 {
+        return None;
+    }
+    let first = vertex_at(p, 0);
+    let second = vertex_at(p, 1);
+    let last = vertex_at(p, count - 1);
+    let before_last = vertex_at(p, count - 2);
+
+    let mut points = p.to_vec();
+    let mut changed = false;
+    if let Some(hit) = nearest_ray_hit(first, Vec2::new(first.x - second.x, first.y - second.y), boundaries) {
+        points[0] = hit.x;
+        points[1] = hit.y;
+        changed = true;
+    }
+    if let Some(hit) = nearest_ray_hit(
+        last,
+        Vec2::new(last.x - before_last.x, last.y - before_last.y),
+        boundaries,
+    ) {
+        let end = points.len();
+        points[end - 2] = hit.x;
+        points[end - 1] = hit.y;
+        changed = true;
+    }
+    changed.then_some(points)
+}
+
+/// 圆弧两端沿同一个圆延伸：补集 `(span, 2π)` 里离两端最近的交点。
+fn extend_arc_ends(p: &[f64], boundaries: &[EntityIn]) -> Option<Vec<f64>> {
+    let center = Vec2::new(p[0], p[1]);
+    let radius = p[2];
+    let start = p[3];
+    let end = p[4];
+    let span = arc_span(start, end);
+    // 整圆没有可延伸的补集
+    if span >= TWO_PI - PARAM_EPS {
+        return None;
+    }
+
+    let arc_circle = Prim::Circle { center, radius };
+    let mut offsets: Vec<f64> = Vec::new();
+    for boundary in boundaries {
+        for primitive in entity_primitives(boundary) {
+            for hit in primitive_intersections(&arc_circle, &primitive) {
+                let offset = arc_offset((hit.y - center.y).atan2(hit.x - center.x), start);
+                if offset > span + PARAM_EPS && offset < TWO_PI - PARAM_EPS {
+                    offsets.push(offset);
+                }
+            }
+        }
+    }
+    if offsets.is_empty() {
+        return None;
+    }
+    offsets.sort_by(f64::total_cmp);
+
+    let extend_end = offsets[0];
+    let extend_start = *offsets.last().unwrap();
+    let (new_start, new_end) = if extend_end < extend_start - PARAM_EPS {
+        (
+            normalize_angle(start + extend_start),
+            normalize_angle(start + extend_end),
+        )
+    } else {
+        // 补集太小，两端会撞上：只延伸终点端，保证不越过整圆
+        (start, normalize_angle(start + extend_end))
+    };
+
+    Some(vec![center.x, center.y, radius, new_start, new_end])
+}
+
+/// 批量延伸：把每个目标图元的**两端**都延伸到最近的边界。
+///
+/// 输入输出与 `trim_outer` 同构。没有边界的端保持不动；
+/// 两端都没有边界时该图元计入 `skipped`。
+pub fn extend_ends_json(input: &str) -> Result<String, String> {
+    let parsed: BatchInput =
+        serde_json::from_str(input).map_err(|error| format!("解析延伸输入失败: {error}"))?;
+
+    let mut splits = Vec::new();
+    let mut skipped = 0usize;
+    for target in &parsed.targets {
+        let extended = match target.kind.as_str() {
+            "line" if target.points.len() >= 4 => extend_line_ends(&target.points, &parsed.boundaries),
+            "polyline" if target.points.len() >= 4 => {
+                extend_polyline_ends(&target.points, &parsed.boundaries)
+            }
+            "arc" if target.points.len() >= 5 => extend_arc_ends(&target.points, &parsed.boundaries),
+            // 圆是闭合图元，没有"端"
+            _ => None,
+        };
+        match extended {
+            Some(points) => splits.push(SplitOut {
+                source_id: target.id,
+                pieces: vec![PieceOut {
+                    kind: target.kind.clone(),
+                    layer: target.layer.clone(),
+                    points,
+                }],
+            }),
+            None => skipped += 1,
+        }
+    }
+
+    let output = SplitOutput { splits, skipped };
+    serde_json::to_string(&output).map_err(|error| format!("序列化延伸结果失败: {error}"))
+}
+
 #[derive(Deserialize)]
 struct SplitInput {
     #[serde(default)]
@@ -867,6 +1193,18 @@ pub fn intersections(json: &str) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn split_at_points(json: &str) -> Result<String, JsError> {
     split_at_points_json(json).map_err(|error| JsError::new(&error))
+}
+
+/// wasm：批量修剪（剪掉两端伸出边界的部分）。
+#[wasm_bindgen]
+pub fn trim_outer(json: &str) -> Result<String, JsError> {
+    trim_outer_json(json).map_err(|error| JsError::new(&error))
+}
+
+/// wasm：批量延伸（两端延伸到最近的边界）。
+#[wasm_bindgen]
+pub fn extend_ends(json: &str) -> Result<String, JsError> {
+    extend_ends_json(json).map_err(|error| JsError::new(&error))
 }
 
 /// 内核版本（供 provenance 使用）。

@@ -338,3 +338,179 @@ fn malformed_input_reports_error() {
     assert!(draft_geom::intersections_json("{").is_err());
     assert!(draft_geom::split_at_points_json("not json").is_err());
 }
+
+// ───────────────────── 批量修剪 / 延伸 ─────────────────────
+
+/// 调一次批量运算，返回 `[(source_id, [pieces])]`。
+fn batch(
+    operation: fn(&str) -> Result<String, String>,
+    targets: Value,
+    boundaries: Value,
+) -> Vec<(u32, Vec<Vec<f64>>)> {
+    let input = json!({ "targets": targets, "boundaries": boundaries }).to_string();
+    let output = operation(&input).expect("批量运算应成功");
+    let value: Value = serde_json::from_str(&output).expect("应产出合法 JSON");
+    value["splits"]
+        .as_array()
+        .expect("splits 应为数组")
+        .iter()
+        .map(|split| {
+            (
+                split["sourceId"].as_u64().unwrap() as u32,
+                split["pieces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|piece| {
+                        piece["points"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|value| value.as_f64().unwrap())
+                            .collect()
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn trim_targets(targets: Value, boundaries: Value) -> Vec<(u32, Vec<Vec<f64>>)> {
+    batch(draft_geom::trim_outer_json, targets, boundaries)
+}
+
+fn extend_targets(targets: Value, boundaries: Value) -> Vec<(u32, Vec<Vec<f64>>)> {
+    batch(draft_geom::extend_ends_json, targets, boundaries)
+}
+
+#[test]
+fn trim_outer_keeps_between_outermost_cuts() {
+    let splits = trim_targets(
+        json!([line(1, [0.0, 0.0, 20.0, 0.0])]),
+        json!([line(2, [5.0, -5.0, 5.0, 5.0]), line(3, [15.0, -5.0, 15.0, 5.0])]),
+    );
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].0, 1);
+    assert_eq!(splits[0].1, vec![vec![5.0, 0.0, 15.0, 0.0]]);
+}
+
+#[test]
+fn trim_outer_skips_entities_with_fewer_than_two_cuts() {
+    // 一条边界只切一刀：不知道该留哪边，跳过而不是猜
+    let splits = trim_targets(
+        json!([line(1, [0.0, 0.0, 20.0, 0.0])]),
+        json!([line(2, [5.0, -5.0, 5.0, 5.0])]),
+    );
+    assert!(splits.is_empty(), "只切一刀时不做修剪");
+
+    // 边界正好落在端点上：端点上的交点不算切点
+    let splits = trim_targets(
+        json!([line(1, [0.0, 0.0, 20.0, 0.0])]),
+        json!([line(2, [20.0, -5.0, 20.0, 5.0])]),
+    );
+    assert!(splits.is_empty());
+}
+
+#[test]
+fn trim_outer_polyline_and_circle() {
+    let splits = trim_targets(
+        json!([polyline(1, vec![0.0, 0.0, 20.0, 0.0, 20.0, 10.0])]),
+        json!([line(2, [5.0, -5.0, 5.0, 5.0]), line(3, [15.0, -5.0, 15.0, 5.0])]),
+    );
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].1, vec![vec![5.0, 0.0, 15.0, 0.0]]);
+
+    // 圆是闭合图元，"两端"没有定义
+    let splits = trim_targets(
+        json!([circle(4, 0.0, 0.0, 2.0)]),
+        json!([line(1, [-5.0, 0.0, 5.0, 0.0])]),
+    );
+    assert!(splits.is_empty());
+}
+
+#[test]
+fn trim_outer_arc_trims_both_directions() {
+    // 上半圆 0→π，两条过圆心的斜线切在 45°、135°、225°、315°
+    let splits = trim_targets(
+        json!([arc(1, 0.0, 0.0, 5.0, 0.0, std::f64::consts::PI)]),
+        json!([
+            line(2, [-10.0, -10.0, 10.0, 10.0]),
+            line(3, [-10.0, 10.0, 10.0, -10.0]),
+        ]),
+    );
+    assert_eq!(splits.len(), 1);
+    let points = &splits[0].1[0];
+    assert!(near(points[3], std::f64::consts::FRAC_PI_4), "起点收到 45°");
+    assert!(near(points[4], 3.0 * std::f64::consts::FRAC_PI_4), "终点收到 135°");
+}
+
+#[test]
+fn extend_ends_both_directions() {
+    let splits = extend_targets(
+        json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
+        json!([line(2, [0.0, -5.0, 0.0, 5.0]), line(3, [20.0, -5.0, 20.0, 5.0])]),
+    );
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].1, vec![vec![0.0, 0.0, 20.0, 0.0]]);
+}
+
+#[test]
+fn extend_ends_only_extends_ends_with_boundaries() {
+    let splits = extend_targets(
+        json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
+        json!([line(3, [20.0, -5.0, 20.0, 5.0])]),
+    );
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].1, vec![vec![5.0, 0.0, 20.0, 0.0]], "起点没有边界就保持不动");
+}
+
+#[test]
+fn extend_ends_skips_without_boundaries_and_circles() {
+    let splits = extend_targets(
+        json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
+        json!([]),
+    );
+    assert!(splits.is_empty());
+
+    let splits = extend_targets(
+        json!([circle(4, 0.0, 0.0, 2.0)]),
+        json!([line(2, [-5.0, 0.0, 5.0, 0.0])]),
+    );
+    assert!(splits.is_empty(), "圆没有端点可延伸");
+}
+
+#[test]
+fn extend_ends_polyline_and_arc() {
+    let splits = extend_targets(
+        json!([polyline(1, vec![5.0, 0.0, 15.0, 0.0])]),
+        json!([line(2, [0.0, -5.0, 0.0, 5.0]), line(3, [20.0, -5.0, 20.0, 5.0])]),
+    );
+    assert_eq!(splits[0].1, vec![vec![0.0, 0.0, 20.0, 0.0]]);
+
+    // 四分之一弧：两端各延伸到圆与坐标轴的交点（270° 与 180°）
+    let splits = extend_targets(
+        json!([arc(1, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2)]),
+        json!([line(2, [0.0, -10.0, 0.0, 10.0]), line(3, [-10.0, 0.0, 10.0, 0.0])]),
+    );
+    assert_eq!(splits.len(), 1);
+    let points = &splits[0].1[0];
+    assert!(near(points[3], 3.0 * std::f64::consts::FRAC_PI_2), "起点延到 270°");
+    assert!(near(points[4], std::f64::consts::PI), "终点延到 180°");
+}
+
+#[test]
+fn batch_operations_keep_other_entities_untouched() {
+    // 边界只是"尺子"：批量修剪/延伸不应该改动它们
+    let boundaries = json!([line(2, [5.0, -5.0, 5.0, 5.0]), line(3, [15.0, -5.0, 15.0, 5.0])]);
+    let splits = trim_targets(json!([line(1, [0.0, 0.0, 20.0, 0.0])]), boundaries.clone());
+    assert_eq!(splits.len(), 1);
+    assert!(splits.iter().all(|(id, _)| *id != 2 && *id != 3));
+
+    // 延伸用的边界要在线段两端之外（5/15 正好是端点，射线从端点出发时 t=0 不算）
+    let splits = extend_targets(
+        json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
+        json!([line(2, [0.0, -5.0, 0.0, 5.0]), line(3, [20.0, -5.0, 20.0, 5.0])]),
+    );
+    assert_eq!(splits.len(), 1);
+    assert!(splits.iter().all(|(id, _)| *id != 2 && *id != 3));
+}
