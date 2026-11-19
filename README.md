@@ -177,6 +177,18 @@ extend_ends(json)  // { targets, boundaries } → { splits, skipped }
 单点修剪/延伸在 JS 里即时算完更直接；批量的图元对是平方级，
 且有剪枝与射线/求交的统一实现，才值得单独一个 wasm 产物。
 
+## 两条通道：JSON 与列式二进制
+
+`break_at_intersections` 有两个入口：
+
+| 入口 | 编码 | 适用 |
+|---|---|---|
+| `break_at_intersections` | JSON | 小批量、调试、肉眼可读 |
+| `break_at_intersections_bytes` | parcel（f64 字节 + 偏移表） | 大批量；8,000 图元端到端快 4× |
+
+服务端对 parcel **不做解析**：请求体原样交给 wasm，返回字节原样发出。
+格式定义与跨语言测试见 `docs/performance-refactor.md` §7.6。
+
 ## 已支持
 
 | 图元 | 说明 |

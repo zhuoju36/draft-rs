@@ -3,9 +3,10 @@
 use wasm_bindgen::prelude::*;
 
 use crate::json::{
-    break_at_intersections_json, extend_ends_json, intersections_json, split_at_points_json,
-    trim_outer_json,
+    break_at_intersections_json, break_entities, extend_ends_json, intersections_json,
+    split_at_points_json, trim_outer_json,
 };
+use crate::parcel::{decode_entities, encode_break};
 
 
 // ───────────────────────────── wasm 入口 ─────────────────────────────
@@ -38,6 +39,13 @@ pub fn extend_ends(json: &str) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn break_at_intersections(json: &str) -> Result<String, JsError> {
     break_at_intersections_json(json).map_err(|error| JsError::new(&error))
+}
+
+/// wasm：求交并切分（列式二进制进出，省掉 JSON 解析）。
+#[wasm_bindgen]
+pub fn break_at_intersections_bytes(bytes: &[u8]) -> Result<Vec<u8>, JsError> {
+    let entities = decode_entities(bytes).map_err(|error| JsError::new(&error))?;
+    Ok(encode_break(&break_entities(&entities)))
 }
 
 /// 内核版本（供 provenance 使用）。

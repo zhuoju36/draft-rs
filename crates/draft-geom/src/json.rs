@@ -325,9 +325,13 @@ pub struct BreakOutput {
 pub fn break_at_intersections_json(input: &str) -> Result<String, String> {
     let parsed: IntersectInput =
         serde_json::from_str(input).map_err(|error| format!("解析求交输入失败: {error}"))?;
-    let tolerance = POINT_EPS;
+    let output = break_entities(&parsed.entities);
+    serde_json::to_string(&output).map_err(|error| format!("序列化打断结果失败: {error}"))
+}
 
-    let (prepared, skipped) = prepare(&parsed.entities);
+/// 求交 + 切分的核心（不经过 JSON，供 JSON / parcel 两条通道共用）。
+pub fn break_entities(entities: &[EntityIn]) -> BreakOutput {
+    let (prepared, skipped) = prepare(entities);
     let boxes: Vec<BBox> = prepared.iter().map(|item| item.bbox).collect();
     let candidates = Sweep::build(&boxes).pairs();
 
@@ -348,12 +352,11 @@ pub fn break_at_intersections_json(input: &str) -> Result<String, String> {
     cuts.dedup_by(|left, right| left.distance_to(*right) <= POINT_EPS);
     let intersections = cuts.len();
 
-    let output = BreakOutput {
-        splits: split_entities(&parsed.entities, &cuts, tolerance).splits,
+    BreakOutput {
+        splits: split_entities(entities, &cuts, POINT_EPS).splits,
         skipped,
         intersections,
-    };
-    serde_json::to_string(&output).map_err(|error| format!("序列化打断结果失败: {error}"))
+    }
 }
 
 #[derive(Deserialize)]

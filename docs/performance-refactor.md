@@ -1,6 +1,6 @@
 # draft-rs 性能梳理与重构方案
 
-> 状态：**R0 模块化 + P1 去重复 + P2 空间索引 + P3 组合命令已落地**，P3 的列式编码与 P4/P5 待做
+> 状态：**R0 模块化 + P1 去重复 + P2 空间索引 + P3 组合命令与列式编码已落地**，P4/P5 待做
 > 范围：`draft-geom`（批量几何）与 `draft-io`（格式解析）
 > 复现：`cargo run -p draft-geom --release --example bench`
 > 结论先行：**算法层面有两处平方级退化**（求交剪枝、批量修剪/延伸无剪枝），
@@ -235,7 +235,36 @@ wasm 体积 210 KB → 240 KB（多了索引代码）。
 `plan.dxf` 上 209 条"图元对交点"记录去重后是 78 个不同位置，
 切分结果与两步完全一致。
 
-### 7.6 尚未做
+### 7.6 列式二进制通道（parcel）
+
+JSON 的开销主要在"十进制文本 ↔ f64"：8,000 图元 0.64 MB 解析约 38 ms。
+`parcel.rs` 直接传 f64 字节：
+
+```
+"DGP1" | 图元数 | 图层数 | ids[u32] | kinds[u8] | layer_index[u32]
+       | point_offsets[u32] | coords[f64] | 图层字符串表
+"DGR1" | 交点数 | skipped | splits | pieces | coords[f64] | 图层字符串表
+```
+
+服务端**不解析**这个格式：把请求体原样交给 wasm，再把返回字节原样发出。
+所以只有两处实现（Rust 编解码、浏览器编解码），由跨语言测试锁一致：
+
+- Rust：`encode_entities` → `decode_entities` → `break_entities` → `encode_break` → `decode_break` 往返一致
+- JS：`test/parcel.test.js` 把 JS 编出的字节喂给 wasm，再解 wasm 返回的字节，并与 JSON 通道逐段比对
+
+HTTP 端到端（含服务端计算与传输）：
+
+| 图元数 | JSON 通道 | 二进制通道 |
+|---|---|---|
+| 63（真实 plan.dxf） | **25.7 ms** | 29.0 ms |
+| 500 | 24.9 ms | **14.5 ms** |
+| 2,000 | 26.8 ms | **10.6 ms** |
+| 8,000 | 122.6 ms | **30.1 ms（4×）** |
+
+图元少时二进制反而慢（编解码的固定开销），所以客户端按规模选通道：
+`entities.length >= 200` 走二进制，否则走 JSON；宿主只支持其中一条时自动回退。
+
+### 7.7 尚未做
 
 - `draft-io` 的模块拆分（read / flatten / write / wasm）——403 行，优先级低。
 - P4 编译选项（`opt-level` 3 vs z）、P5 draft-io 微优化。

@@ -19,10 +19,14 @@
 mod constants;
 mod geom;
 mod json;
+mod parcel;
 mod wasm;
 
+pub use geom::entity::EntityIn;
+pub use json::break_entities;
 pub use json::{
     break_at_intersections_json, extend_ends_json, intersections_json, split_at_points_json,
     trim_outer_json,
 };
+pub use parcel::{decode_break, decode_entities, encode_break, encode_entities};
 pub use wasm::*;

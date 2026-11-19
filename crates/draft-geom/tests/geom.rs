@@ -573,3 +573,52 @@ fn break_at_intersections_dedupes_shared_points() {
     assert_eq!(splits.len(), 3, "三条线都在交点处被切开");
     assert!(splits.iter().all(|split| split["pieces"].as_array().unwrap().len() == 2));
 }
+
+// ───────────────────── 列式二进制通道 ─────────────────────
+
+#[test]
+fn parcel_break_matches_json() {
+    let entities = vec![
+        draft_geom::EntityIn {
+            id: 1,
+            kind: "line".to_string(),
+            layer: "梁".to_string(),
+            points: vec![0.0, 0.0, 10.0, 10.0],
+        },
+        draft_geom::EntityIn {
+            id: 2,
+            kind: "line".to_string(),
+            layer: "梁".to_string(),
+            points: vec![0.0, 10.0, 10.0, 0.0],
+        },
+        draft_geom::EntityIn {
+            id: 3,
+            kind: "arc".to_string(),
+            layer: "柱".to_string(),
+            points: vec![0.0, 0.0, 5.0, 0.0, std::f64::consts::PI],
+        },
+    ];
+
+    let expected = draft_geom::break_entities(&entities);
+
+    // 编码 → 解码 → 再编码，与直接算的结果一致
+    let parcel = draft_geom::encode_entities(&entities);
+    let decoded = draft_geom::decode_entities(&parcel).unwrap();
+    let reconstructed = draft_geom::break_entities(&decoded);
+    assert_eq!(reconstructed.intersections, expected.intersections);
+    assert_eq!(reconstructed.splits.len(), expected.splits.len());
+
+    let encoded = draft_geom::encode_break(&reconstructed);
+    let back = draft_geom::decode_break(&encoded).unwrap();
+    assert_eq!(back.intersections, expected.intersections);
+    assert_eq!(back.splits.len(), expected.splits.len());
+    for (left, right) in back.splits.iter().zip(expected.splits.iter()) {
+        assert_eq!(left.source_id, right.source_id);
+        assert_eq!(left.pieces.len(), right.pieces.len());
+        for (left_piece, right_piece) in left.pieces.iter().zip(right.pieces.iter()) {
+            assert_eq!(left_piece.kind, right_piece.kind);
+            assert_eq!(left_piece.layer, right_piece.layer);
+            assert_eq!(left_piece.points, right_piece.points);
+        }
+    }
+}
