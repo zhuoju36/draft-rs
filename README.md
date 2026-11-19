@@ -83,6 +83,27 @@ read_drawing(bytes, format) -> JSON
 **为什么返回 JSON 而不是 TypedArray**：最小实现阶段图元种类多、字段差异大，
 JSON 的接线成本远低于逐类型手写绑定。契约稳定后换编码不改接口形状。
 
+## 代码结构（draft-geom）
+
+```
+src/
+├── lib.rs            门面：module 声明 + 重新导出
+├── constants.rs      容差常量
+├── geom/
+│   ├── vec.rs        Vec2 / BBox / 角度 / 投影
+│   ├── entity.rs     EntityIn / Prim / Prepared（批量预热）
+│   ├── intersect.rs  基元求交与射线
+│   ├── split.rs      按点切分
+│   ├── trim.rs       批量修剪
+│   ├── extend.rs     批量延伸
+│   └── index.rs      扫描索引与边界索引
+├── json.rs           JSON DTO 与四个入口（唯一编码边界）
+└── wasm.rs           wasm 绑定
+```
+
+`json.rs` 是唯一的编码边界：换编码（列式数组、会话句柄）只动这一层。
+性能数据与重构计划见 [`docs/performance-refactor.md`](docs/performance-refactor.md)。
+
 ## 几何内核：draft-geom
 
 只做**批量**语义的四件事（交互式单点操作在 bio 的客户端 JS 里，见下）：
