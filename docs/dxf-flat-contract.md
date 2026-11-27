@@ -1,0 +1,216 @@
+# DXF / DWG → 扁平图元 JSON：字段契约
+
+> 状态：**P6.2 / P6.3 前置已落地**（面导入 / 真实 Z / 闭合多段线）
+> 实现：`crates/draft-io/src/read.rs`（读）、`write.rs`（写）
+> 出口：`read_drawing(bytes, format) -> JSON`（wasm 签名不变）
+> 适用范围：`draft-io` 的 JSON 契约，也是 bio `ctx.draft` 的输入格式
+
+本文是 `read_drawing` 输出的字段契约。它只描述 **read.rs 实际产出的 JSON**；
+acadrust 的实体类型不出现在契约里（见 bio ADR-0011：不暴露第三方类型）。
+
+## 兼容性原则
+
+1. **旧字段不动**：`line` / `circle` / `arc` / `polyline` / `point` / `text`
+   六种 kind 的 `points` 布局与语义**完全不变**（见下表）。
+2. **新增只走可选字段或新 kind**：`points3d`、`elevation`、`normal`、
+   `closed`、`bulges`、`loops`、`arcApprox`、`insunits` 全部是可选的；
+   旧调用方（bio 的 `document.ts`）不认识这些键时会直接忽略，
+   行为与升级前一致。
+3. **`skipped` 语义不变**：仍是"归为 `other` 的图元数"，
+   不因新增字段而变化；新增的 `other` 分支（取不到边界的 HATCH、
+   退化 3DFACE）也计入 `skipped`。
+4. **新 kind 是新增枚举值**：`polyline3d` / `face3d` / `hatch` 只可能出现在
+   新版本输出里；按 `kind` 分支的旧代码需要给未知 kind 一个兜底分支。
+
+## 顶层结构
+
+```jsonc
+{
+  "format": "dxf",            // "dxf" | "dwg"
+  "layers": ["0", "梁", "填充"],
+  "entities": [ /* 见下 */ ],
+  "bbox": [0.0, 0.0, 10.0, 6.5], // [minX, minY, maxX, maxY]；无图元时为 null
+  "skipped": 0,
+  "insunits": 6               // 可选；DXF $INSUNITS
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `format` | `"dxf"` \| `"dwg"` | 实际解析出的格式 |
+| `layers` | `string[]` | 图层名，按文件顺序 |
+| `entities` | `Entity[]` | 图元列表，按文件顺序 |
+| `bbox` | `[number, number, number, number]` \| `null` | 二维包围盒；含 HATCH / 3DFACE 等新 kind 的 xy 范围 |
+| `skipped` | `number` | 无法处理的图元数（如实报告，不静默丢弃） |
+| `insunits` | `number?` | DXF `$INSUNITS`；**0（无单位）或文件未写该变量时不输出** |
+
+`bbox` 的计算：原有六种 kind 仍只按 `points` 计算（包含 arc/circle 的既有口径，
+本次未改）；新 kind 没有 `points`，改用 `points3d` / `loops` 的 xy。
+
+## 图元通用字段
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `kind` | `string` | 图元种类，见下表 |
+| `raw_type` | `string` | 原始 DXF 类型名（排查用；`other` 时尤其有用） |
+| `layer` | `string` | 图层名 |
+| `points` | `number[]?` | 扁平二维坐标，布局随 `kind`（见下表）；没有时为缺省 |
+| `text` | `string?` | 文字内容（仅 `text`） |
+| `points3d` | `number[]?` | 扁平三维坐标 `[x0,y0,z0,…]` |
+| `elevation` | `number?` | OCS 平面的 Z |
+| `normal` | `[number, number, number]?` | 挤出方向；缺省 `(0,0,1)` 不写 |
+| `closed` | `boolean?` | 多段线是否闭合 |
+| `bulges` | `number[]?` | 每个顶点的 bulge；全 0 不写 |
+| `loops` | `number[][][]?` | HATCH 边界环，每环一组 `[x,y,z]`，首尾不重复 |
+| `arcApprox` | `true?` | 边界含非直线段（弧 / 椭圆 / bulge / 样条），已按弦或拟合点离散 |
+
+## kind 与 `points` 布局
+
+| kind | `raw_type` | `points` | 新增字段 |
+|---|---|---|---|
+| `line` | `LINE` | `[x0,y0,x1,y1]` | `points3d`（6 个分量，含真实 Z） |
+| `circle` | `CIRCLE` | `[cx,cy,r]` | `elevation`（圆心 z）、`normal`（非缺省时） |
+| `arc` | `ARC` | `[cx,cy,r,start,end]`（弧度） | `elevation`（圆心 z）、`normal`（非缺省时） |
+| `polyline` | `LWPOLYLINE` \| `POLYLINE` | 各顶点 `[x0,y0,x1,y1,…]` | `points3d`、`elevation`、`closed`、`bulges`（LWPOLYLINE） |
+| `point` | `POINT` | `[x,y]` | `points3d`（3 个分量） |
+| `text` | `TEXT` | `[x,y]`（插入点） | `text` |
+| `polyline3d` | `POLYLINE`（3D 标志位） | 无 | `points3d`、`closed` |
+| `face3d` | `3DFACE` | 无 | `points3d`（3 或 4 个顶点，扁平 9 或 12 个分量） |
+| `hatch` | `HATCH` | 无 | `loops`、`arcApprox`（必要时） |
+| `other` | 原类型名 | 无 | 无（如实报告"没处理"） |
+
+### 说明
+
+* **`polyline` 的两种来源**：轻量多段线 `LWPOLYLINE` 与重多段线 `POLYLINE2D`
+  都输出 `kind: "polyline"`（`raw_type` 区分）。二者都带 `points3d`；
+  z 取 OCS 的 `elevation`（LWPOLYLINE 顶点没有独立 z，POLYLINE2D 的顶点按
+  elevation 平面解释）。
+* **`polyline3d` 的来源**：`POLYLINE3D`（DXF `POLYLINE` + 3D 标志位）。
+  顶点是真正的三维点，因此没有二维 `points`，只有 `points3d` + `closed`。
+* **`bulges` 与 `closed`**：`bulges` 长度恒等于顶点数；全 0 时不写。
+  `closed` 对 `polyline` / `polyline3d` 恒写（`true`/`false`），
+  不依赖调用方推断。
+* **`points3d` 的 z**：二维图纸里全 0，此时坐标数值与旧版 `points` 一致；
+  真实 Z 图纸（结构构件、地形面）里逐点保留。
+* **退化 3DFACE**：少于 3 个不同角点时归 `other` + `skipped`，不造面。
+* **文字没有 `points3d`**：本次不扩展 TEXT 的 Z（见"遗留"）。
+
+## HATCH 边界：实现方式与限制
+
+HATCH 不输出 `points`，只输出 `loops`——每个边界路径（含 islands）一个环，
+按文件顺序排列：
+
+```jsonc
+{
+  "kind": "hatch",
+  "raw_type": "HATCH",
+  "layer": "填充",
+  "loops": [
+    [[0, 0, 1.25], [10, 0, 1.25], [10, 6, 1.25], [0, 6, 1.25]],   // 外环
+    [[2, 2, 1.25], [4, 2, 1.25], [4, 4, 1.25], [2, 4, 1.25]]      // island
+  ]
+}
+```
+
+实现：
+
+1. 直接使用 acadrust 解析出的 `Hatch.paths`（`BoundaryPath` / `BoundaryEdge`），
+   **不重新解析 DXF 文本，也不猜测边界**。
+2. 每条路径的边按顺序连成环，相邻重复点去重；闭合时**去掉重复的首尾点**
+   （即"首尾不重复"）。
+3. 环上每个点的 z 取 HATCH 的 `elevation`（边界路径都在同一个 OCS 平面）。
+4. 直线边直接用端点；弧 / 椭圆 / 带 bulge 的多段线按弦离散：
+
+   | 边 | 处理 |
+   |---|---|
+   | 直线 `Line` | 两端点 |
+   | 圆弧 `CircularArc` | 按圆心角离散，每段 ≤ 10°，总段数 2–128 |
+   | 椭圆弧 `EllipticArc` | 按椭圆参数角离散，同样 10° 上限 |
+   | 多段线 `Polyline` | 逐段直线；`bulge ≠ 0` 时展开为圆弧再离散 |
+   | 样条 `Spline` | 有拟合点（fit points）时按拟合点折线；否则**整条路径丢弃**（不拿控制多边形冒充曲线） |
+
+   只要用过上述任一非直线离散，就输出 `arcApprox: true`。
+5. 环少于 3 个有效点时丢弃该路径；一个环都拿不到时，
+   HATCH 保持 `kind: "other"`、`raw_type: "HATCH"`，并计入 `skipped`
+   ——符合"无法取得边界时如实报告，不造几何"。
+
+限制（已知且刻意）：
+
+* 环坐标是 **OCS**：HATCH 的 `normal` 不是 `(0,0,1)` 时未做 OCS→WCS 变换，
+  x/y 与文件里的边界一致，z 等于 `elevation`。
+* `loops` 里不区分"外环 / island"，只有文件顺序；需要内外判断时应由调用方
+  按面积或点在多边形内自行判定。
+* 部分路径被丢弃（例如没有拟合点的样条）时，其余环照常输出，
+  但**不会**额外报告"少了几条环"（`skipped` 只统计整个图元）。
+
+## 写出：`write_dxf_json` 消费的字段
+
+写出与读取互逆：读出的 JSON 直接写回，新增可选字段会被消费；
+缺省时按旧行为写成零值。
+
+| 字段 | 写出行 |
+|---|---|
+| `points` | `line` / `circle` / `arc` / `polyline` / `point` / `text` 的二维主坐标（布局同上） |
+| `points3d` | `line` / `point` 的真实 Z；`polyline3d` 的全部顶点；`face3d` 的 3/4 个顶点 |
+| `elevation` | `circle` / `arc` 的圆心 z；`polyline` / `polyline3d` 的 elevation |
+| `normal` | `circle` / `arc` 的挤出方向 |
+| `closed` | `polyline` / `polyline3d` 的闭合标志 |
+| `bulges` | `polyline` 每个顶点的 bulge（长度不足按 0） |
+| `loops` | `hatch` 的边界环：每环写成一条闭合边界路径（`Polyline` 边，弧段近似已丢失） |
+| `insunits` | 文档 `$INSUNITS` |
+
+写出侧的限制：
+
+* `kind: "other"` 与未知 kind 一律**报错而不是丢弃**（静默丢图元比报错危险）。
+* 写出沿用既有的最小实现：`polyline` 统一写成 `LWPOLYLINE`
+  （重多段线的宽度/拟合信息不保留）。
+* `hatch` 写成 **SOLID** 填充，环边界按第一环第一个点的 z 放在一个平面上；
+  图案、渐变、OCS 法向不保留。
+* `face3d` 的不可见边标志不保留。
+
+## 示例
+
+```jsonc
+{
+  "format": "dxf",
+  "layers": ["0", "梁", "填充", "面"],
+  "entities": [
+    { "kind": "line", "raw_type": "LINE", "layer": "梁",
+      "points": [0.0, 0.0, 10.0, 0.0],
+      "points3d": [0.0, 0.0, 5.0, 10.0, 0.0, 5.0] },
+    { "kind": "polyline", "raw_type": "LWPOLYLINE", "layer": "梁",
+      "points": [0.0, 0.0, 10.0, 0.0, 10.0, 6.0, 0.0, 6.0],
+      "points3d": [0.0,0.0,3.5, 10.0,0.0,3.5, 10.0,6.0,3.5, 0.0,6.0,3.5],
+      "elevation": 3.5, "closed": true, "bulges": [0.5, 0.0, 0.0, 0.0] },
+    { "kind": "face3d", "raw_type": "3DFACE", "layer": "面",
+      "points3d": [0.0,0.0,1.0, 10.0,0.0,2.0, 10.0,6.0,3.0, 0.0,6.0,4.0] },
+    { "kind": "hatch", "raw_type": "HATCH", "layer": "填充",
+      "loops": [
+        [[0.0,0.0,1.25], [10.0,0.0,1.25], [10.0,6.0,1.25], [0.0,6.0,1.25]],
+        [[2.0,2.0,1.25], [4.0,2.0,1.25], [4.0,4.0,1.25], [2.0,4.0,1.25]]
+      ] }
+  ],
+  "bbox": [0.0, 0.0, 10.0, 6.5],
+  "skipped": 0,
+  "insunits": 6
+}
+```
+
+## 测试
+
+* `crates/draft-io/tests/parse.rs`：原有六种 kind 的解析与 bbox。
+* `crates/draft-io/tests/roundtrip.rs`：原有往返契约。
+* `crates/draft-io/tests/extended.rs`：本次新增——闭合 LWPOLYLINE / elevation /
+  bulge / 3DFACE / HATCH（含 island 与圆弧边界）/ `$INSUNITS` / 真实 Z /
+  重多段线 2D-3D / 新 kind 往返。
+* `crates/draft-io/tests/fixtures/hatch-face3d.dxf`：同时被 node 冒烟复用
+  （`scripts/wasm-smoke.mjs`）。
+
+## 遗留
+
+* TEXT 的 Z 尚未输出（`text` 只有二维插入点）。
+* 所有 OCS→WCS 变换未做：`normal ≠ (0,0,1)` 的 HATCH / LWPOLYLINE
+  只输出 OCS 坐标（圆/弧只额外输出 `normal`，由调用方决定是否变换）。
+* HATCH 的部分环丢弃不单独计数；样条边界只认拟合点。
+* 弧的弦离散步长固定 10°，未按图纸精度自适应。
+* `other` 里的 MTEXT / SPLINE / ELLIPSE / INSERT / DIMENSION 等仍未展开。
