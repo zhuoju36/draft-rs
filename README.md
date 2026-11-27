@@ -17,7 +17,7 @@ DXF / DWG ──draft-io──▶ 扁平图元 JSON ──▶ bio 的 ctx.draft
 
 | crate | 职责 | 依赖 | wasm 编译 | wasm 体积 |
 |---|---|---|---|---|
-| `draft-io` | 格式解析与写出 | acadrust | 约 15 分钟 | 3.7 MB |
+| `draft-io` | 格式解析与写出 | acadrust | 约 15 分钟 | 3.1 MB |
 | `draft-geom` | 批量求交、切分、修剪、延伸 | 只有 serde | **约 6 秒** | **210 KB** |
 
 > 合成一个 crate 会让"改一行求交"也付一次十几分钟的编译代价。
@@ -45,6 +45,11 @@ cargo build -p draft-io --target wasm32-unknown-unknown --release
 wasm-bindgen --target nodejs --out-dir pkg --out-name draft_io \
   target/wasm32-unknown-unknown/release/draft_io.wasm
 
+# 等价的一步构建（wasm-pack 会顺带跑 wasm-opt；必须在 crate 目录里执行）
+(cd crates/draft-io && wasm-pack build --target nodejs --release \
+  --out-dir ../../pkg --out-name draft_io)
+node scripts/wasm-smoke.mjs      # 读 HATCH/3DFACE 夹具 → 写出 → 读回
+
 # WASM（Node 目标）：几何内核（快，几秒钟）
 cargo build -p draft-geom --target wasm32-unknown-unknown --release
 wasm-bindgen --target nodejs --out-dir pkg-geom --out-name draft_geom \
@@ -63,7 +68,7 @@ cargo run -p draft-geom --release --example bench
 | 首次原生编译 | **14 分 32 秒** |
 | 首次 wasm32 release 编译 | 约 15 分钟 |
 | 依赖数 | 51（`default-features = false` 已去掉 rayon） |
-| wasm 体积 | **3.7 MB**（真实实现）；0.5 MB 是只调两个读函数的探针下界 |
+| wasm 体积 | **3.1 MB**（真实实现，wasm-pack + wasm-opt）；0.5 MB 是只调两个读函数的探针下界 |
 
 > `acadrust` 是覆盖整套 DXF/DWG schema 的大 crate，编译慢是它的固有成本。
 > 因此刻意把依赖**隔离在本仓库**：bio 侧只依赖 `pkg/` 产物。
@@ -77,8 +82,13 @@ read_drawing(bytes, format) -> JSON
 ```
 
 `format` 取 `"auto" | "dxf" | "dwg"`。返回结构见
-`crates/draft-io/src/lib.rs` 的 `DrawingJson`，与
-`bio/packages/bio-draft/src/types.ts` 的 `DraftBackend` 契约对应。
+[`docs/dxf-flat-contract.md`](docs/dxf-flat-contract.md)（字段表、kind 与限制），
+与 `bio/packages/bio-draft/src/types.ts` 的 `DraftBackend` 契约对应。
+
+原有六种 kind（`line` / `circle` / `arc` / `polyline` / `point` / `text`）的
+`points` 布局保持不变；Z 坐标、闭合、bulge、HATCH 边界环、`$INSUNITS`
+等新信息都是**可选字段**或新 kind（`polyline3d` / `face3d` / `hatch`），
+旧调用方不受影响。
 
 **为什么返回 JSON 而不是 TypedArray**：最小实现阶段图元种类多、字段差异大，
 JSON 的接线成本远低于逐类型手写绑定。契约稳定后换编码不改接口形状。
