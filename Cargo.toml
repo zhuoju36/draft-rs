@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/draft-io"]
+members = ["crates/draft-io", "crates/draft-geom"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,3 +23,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 # 不要 strip：会破坏 wasm 的 target_features 段（femrs 的教训）
+
+# 几何内核是纯计算热点，优先速度；格式解析（draft-io）保持 "z" 控体积。
+# Cargo 允许按包覆盖 opt-level（lto 只能全局设）。
+[profile.release.package.draft-geom]
+opt-level = 3

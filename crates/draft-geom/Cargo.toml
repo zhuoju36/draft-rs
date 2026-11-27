@@ -1,0 +1,17 @@
+[package]
+name = "draft-geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "图纸几何：批量求交与按点切分（供 bio 的 ctx.cad 消费）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

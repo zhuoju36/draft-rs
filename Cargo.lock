@@ -77,6 +77,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "draft-geom"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "draft-io"
 version = "0.1.0"
 dependencies = [
