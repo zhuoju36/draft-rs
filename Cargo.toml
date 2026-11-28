@@ -6,7 +6,7 @@ members = ["crates/draft-io", "crates/draft-geom"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 # MPL-2.0（文件级 copyleft，见 bio 的 ADR-0004 / ADR-0010）

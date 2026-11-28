@@ -1,5 +1,9 @@
 # draft-rs
 
+[![license](https://img.shields.io/badge/license-MIT-blue)]()
+[![coverage](https://img.shields.io/badge/coverage-89.5%25-yellowgreen)](docs/coverage.md)
+[![tests](https://img.shields.io/badge/tests-66%20passing-brightgreen)]()
+
 **图纸内核**：DXF / DWG ↔ 扁平图元，以及图元上的**批量几何运算**，
 供 [bio](../bio) 的 `ctx.draft` / `ctx.cad` 消费。
 

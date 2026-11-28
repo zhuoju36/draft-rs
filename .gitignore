@@ -2,3 +2,6 @@ target/
 pkg/
 *.log
 pkg-geom/
+
+# 覆盖率产物
+coverage/
