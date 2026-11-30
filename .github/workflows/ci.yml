@@ -1,0 +1,135 @@
+name: CI & WASM Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-test:
+    name: Rust workspace tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  wasm-build:
+    name: Build & verify Node.js WASM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli (0.2.130)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+
+      - name: Build draft-io & draft-geom for Node.js
+        run: |
+          cargo build -p draft-io --target wasm32-unknown-unknown --release
+          wasm-bindgen --target nodejs \
+            --out-dir pkg \
+            --out-name draft_io \
+            target/wasm32-unknown-unknown/release/draft_io.wasm
+
+          cargo build -p draft-geom --target wasm32-unknown-unknown --release
+          wasm-bindgen --target nodejs \
+            --out-dir pkg-geom \
+            --out-name draft_geom \
+            target/wasm32-unknown-unknown/release/draft_geom.wasm
+
+      - name: Run Node.js WASM smoke test
+        run: node scripts/wasm-smoke.mjs
+
+      - name: Package WASM bundle & checksum
+        run: |
+          mkdir -p dist
+          cat > pkg/VERSION.json <<EOF
+          {
+            "repo": "${{ github.repository }}",
+            "sha": "${{ github.sha }}",
+            "ref": "${{ github.ref_name }}",
+            "wasmBindgen": "0.2.130",
+            "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cp pkg/VERSION.json pkg-geom/VERSION.json
+          tar -czf dist/draft-rs-wasm-nodejs.tar.gz pkg pkg-geom
+          (cd dist && sha256sum draft-rs-wasm-nodejs.tar.gz > draft-rs-wasm-nodejs.tar.gz.sha256)
+          ls -lh dist/
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: draft-rs-wasm-nodejs
+          path: |
+            dist/draft-rs-wasm-nodejs.tar.gz
+            dist/draft-rs-wasm-nodejs.tar.gz.sha256
+
+      - name: Publish rolling wasm-latest release (main)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view wasm-latest >/dev/null 2>&1; then
+            gh release create wasm-latest \
+              --title "WASM Latest (main)" \
+              --notes "Automated prebuilt Node.js WASM (draft-io + draft-geom) from main branch." \
+              --prerelease
+          fi
+          gh release upload wasm-latest \
+            dist/draft-rs-wasm-nodejs.tar.gz \
+            dist/draft-rs-wasm-nodejs.tar.gz.sha256 \
+            --clobber
+          gh release edit wasm-latest \
+            --target "${{ github.sha }}" \
+            --notes "Automated prebuilt Node.js WASM (draft-io + draft-geom) from \`${{ github.sha }}\`."
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" \
+              dist/draft-rs-wasm-nodejs.tar.gz \
+              dist/draft-rs-wasm-nodejs.tar.gz.sha256 \
+              --clobber
+          else
+            gh release create "${{ github.ref_name }}" \
+              dist/draft-rs-wasm-nodejs.tar.gz \
+              dist/draft-rs-wasm-nodejs.tar.gz.sha256 \
+              --generate-notes
+          fi
