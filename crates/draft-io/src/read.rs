@@ -6,21 +6,40 @@
 //! 字段约定见 `docs/dxf-flat-contract.md`：原有六种 kind 的 `points`
 //! 布局**保持不变**，Z 坐标、闭合、bulge、HATCH 边界等一律走**可选字段**
 //! 或新 kind，因此旧的调用方不受影响。
+//!
+//! P317 起，图纸不再只有模型空间图元：块定义（BLOCKS）、布局与视口
+//! （LAYOUT / VIEWPORT）、外部参照（xref 块）、命名编组（GROUP 字典）与
+//! 真实尺寸标注（DIMENSION）都进入扁平契约。它们全部是**新增的可选顶层
+//! 字段或新 kind**，旧调用方忽略即可。
 
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::io::Cursor;
 
+use acadrust::document::CadDocument;
 use acadrust::entities::{
-    BoundaryEdge, BoundaryPath, CircularArcEdge, EllipticArcEdge, EntityType, Face3D, Hatch,
-    LwPolyline, Polyline, Polyline2D, Polyline3D, PolylineEdge,
+    AttributeEntity, BoundaryEdge, BoundaryPath, CircularArcEdge, Dimension, EllipticArcEdge,
+    EntityType, Face3D, Hatch, Insert, LwPolyline, Polyline, Polyline2D, Polyline3D, PolylineEdge,
+    Viewport,
 };
 use acadrust::io::dwg::DwgReader;
 use acadrust::io::dxf::DxfReader;
-use acadrust::types::{Vector2, Vector3};
+use acadrust::objects::ObjectType;
+use acadrust::tables::BlockRecord;
+use acadrust::types::{Handle, Vector2, Vector3};
 use serde::Serialize;
 
 /// 弧段按弦离散时每段的最大圆心角（10°）。
 const ARC_CHORD_STEP: f64 = std::f64::consts::PI / 18.0;
+
+/// INSERT 的块属性（ATTRIB）。
+#[derive(Serialize)]
+struct AttributeJson<'a> {
+    /// 属性标签（ATTDEF 的 tag）
+    tag: &'a str,
+    /// 属性值
+    value: &'a str,
+}
 
 /// 一个图元的扁平表示。
 ///
@@ -29,7 +48,7 @@ const ARC_CHORD_STEP: f64 = std::f64::consts::PI / 18.0;
 #[derive(Serialize, Default)]
 struct EntityJson<'a> {
     /// 类型标记，如 `line` / `circle` / `arc` / `polyline` / `point` / `text` /
-    /// `polyline3d` / `face3d` / `hatch` / `other`
+    /// `polyline3d` / `face3d` / `hatch` / `insert` / `dimension` / `viewport` / `other`
     kind: &'static str,
     /// 原始 DXF 类型名，便于排查（`other` 时尤其有用）
     raw_type: &'static str,
@@ -41,18 +60,20 @@ struct EntityJson<'a> {
     /// * `polyline`：各顶点（弧段用 bulge 表示，此处只给顶点）
     /// * `circle`：`[cx,cy, r]`
     /// * `arc`：`[cx,cy, r, start_angle, end_angle]`（弧度）
-    /// * `point` / `text`：插入点
+    /// * `point` / `text` / `insert`：插入点
+    /// * `dimension`：无（尺寸的定义点在 `points3d`）
+    /// * `viewport`：视口中心 `[cx, cy]`（图纸单位）
     ///
     /// 这个布局是既有契约，**不再改动**；三维信息走 [`Self::points3d`]。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     points: Vec<f64>,
-    /// 文字内容（仅 text/mtext）
+    /// 文字内容（`text` 的文字、`dimension` 的文字覆盖）
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<&'a str>,
     /// 扁平三维坐标 `[x0,y0,z0,x1,y1,z1,…]`。
     ///
-    /// 仅 `line` / `point` / `polyline` / `polyline3d` / `face3d` 输出；
-    /// 二维图纸里 z 全为 0（此时 `points` 与既有行为完全一致）。
+    /// 仅 `line` / `point` / `polyline` / `polyline3d` / `face3d` / `insert` /
+    /// `dimension` 输出；二维图纸里 z 全为 0（此时 `points` 与既有行为完全一致）。
     #[serde(skip_serializing_if = "Option::is_none")]
     points3d: Option<Vec<f64>>,
     /// OCS 平面的 Z：`circle` / `arc` 的圆心 z，`polyline` 的 elevation。
@@ -73,10 +94,132 @@ struct EntityJson<'a> {
     /// 边界环含非直线段（弧 / 椭圆 / bulge / 样条），已按弦或拟合点离散。
     #[serde(rename = "arcApprox", skip_serializing_if = "is_false")]
     arc_approx: bool,
+
+    // ── P317 新增：块 / 布局 / 标注 / 视口 ─────────────────────────
+    /// 所属布局名（仅图纸空间图元）。缺省 = 模型空间。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<&'a str>,
+    /// `insert` 引用的块名。
+    #[serde(rename = "blockName", skip_serializing_if = "Option::is_none")]
+    block_name: Option<&'a str>,
+    /// `insert` 的 X/Y/Z 比例；全 1 时不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<[f64; 3]>,
+    /// `insert` 的旋转角（弧度）/ `dimension` 的尺寸线方向。0 时不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation: Option<f64>,
+    /// `insert` 的块属性。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attributes: Option<Vec<AttributeJson<'a>>>,
+    /// `dimension` 的子类型：`linear` / `aligned`。
+    #[serde(rename = "dimType", skip_serializing_if = "Option::is_none")]
+    dim_type: Option<&'static str>,
+    /// `dimension` 的文字中点（WCS）。
+    #[serde(rename = "textPoint", skip_serializing_if = "Option::is_none")]
+    text_point: Option<[f64; 3]>,
+    /// `dimension` 的实测值（DXF 组码 42）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement: Option<f64>,
+    /// `dimension` 的标注样式名。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<&'a str>,
+    /// `dimension` 的文字附着点（1–9）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment: Option<i16>,
+    /// `dimension` 的文字旋转角（弧度）。0 时不写。
+    #[serde(rename = "textRotation", skip_serializing_if = "Option::is_none")]
+    text_rotation: Option<f64>,
+    /// `viewport` 的纸面宽 / 高。
+    #[serde(rename = "width", skip_serializing_if = "Option::is_none")]
+    width: Option<f64>,
+    #[serde(rename = "height", skip_serializing_if = "Option::is_none")]
+    height: Option<f64>,
+    /// `viewport` 的模型视图中心（`[x, y]`）。
+    #[serde(rename = "viewCenter", skip_serializing_if = "Option::is_none")]
+    view_center: Option<[f64; 2]>,
+    /// `viewport` 的模型可见高度（模型空间单位）。
+    #[serde(rename = "viewHeight", skip_serializing_if = "Option::is_none")]
+    view_height: Option<f64>,
+    /// `viewport` 的 DXF 视口编号（≥2；1 是图纸空间的整体视口，不输出）。
+    #[serde(rename = "viewportId", skip_serializing_if = "Option::is_none")]
+    viewport_id: Option<i16>,
+    /// `viewport` 是否被锁定。
+    #[serde(rename = "locked", skip_serializing_if = "is_false")]
+    locked: bool,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// 块定义（BLOCKS 段里一个 BLOCK…ENDBLK）。
+#[derive(Serialize)]
+struct BlockJson<'a> {
+    name: &'a str,
+    /// 插入基点 `[x, y, z]`
+    #[serde(rename = "basePoint")]
+    base_point: [f64; 3],
+    #[serde(skip_serializing_if = "str::is_empty")]
+    description: &'a str,
+    /// 匿名块（`*D1` / `*U2` / `*T3` 等，通常由标注/填充生成）
+    #[serde(skip_serializing_if = "is_false")]
+    anonymous: bool,
+    /// 块定义内部的图元（模型/图纸空间之外的第三类图元集合）
+    entities: Vec<EntityJson<'a>>,
+}
+
+/// 布局（LAYOUT 表项）。`Model` 是模型布局，不在此列表里。
+#[derive(Serialize)]
+struct LayoutJson<'a> {
+    name: &'a str,
+    #[serde(rename = "tabOrder")]
+    tab_order: i16,
+    /// 纸张宽度（mm，来自 PlotSettings）；未知为 0
+    #[serde(rename = "paperWidth")]
+    paper_width: f64,
+    /// 纸张高度（mm）；未知为 0
+    #[serde(rename = "paperHeight")]
+    paper_height: f64,
+    flags: i16,
+    #[serde(rename = "plotRotation")]
+    plot_rotation: i16,
+}
+
+/// 外部参照（带 xref 标志的块记录 + 指向它的 INSERT 变换）。
+#[derive(Serialize)]
+struct XrefJson<'a> {
+    /// 块记录名（也是参照名）
+    name: &'a str,
+    /// 参照文件路径（DXF 组码 1）
+    path: &'a str,
+    /// 参照插入点 `[x, y, z]`；没有 INSERT 时为缺省
+    #[serde(rename = "insertPoint", skip_serializing_if = "Option::is_none")]
+    insert_point: Option<[f64; 3]>,
+    /// 参照 X/Y/Z 比例；全 1 或没有 INSERT 时不写
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<[f64; 3]>,
+    /// 参照旋转角（弧度）；0 或没有 INSERT 时不写
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation: Option<f64>,
+    #[serde(skip_serializing_if = "is_false")]
+    overlay: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    unloaded: bool,
+}
+
+/// 命名编组（ACAD_GROUP 字典里的 GROUP 对象）。
+#[derive(Serialize)]
+struct GroupJson<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    description: &'a str,
+    #[serde(skip_serializing_if = "is_false")]
+    unselectable: bool,
+    /// 成员：**顶层 `entities` 数组的下标**（0 起）。
+    ///
+    /// 用下标而不是 DXF 句柄：句柄在写出时会被重新分配，下标在
+    /// "读入 → 写出 → 再读入"里稳定，且新建图元天然有下标。
+    entities: Vec<usize>,
 }
 
 /// 图纸的扁平表示。
@@ -94,6 +237,18 @@ struct DrawingJson<'a> {
     /// DXF `$INSUNITS`（插入单位）。0（无单位）或不写时不输出。
     #[serde(skip_serializing_if = "Option::is_none")]
     insunits: Option<i16>,
+    /// 块定义（BLOCKS）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blocks: Vec<BlockJson<'a>>,
+    /// 图纸空间布局（不含 `Model`）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    layouts: Vec<LayoutJson<'a>>,
+    /// 外部参照表。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    xrefs: Vec<XrefJson<'a>>,
+    /// 命名编组。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<GroupJson<'a>>,
 }
 
 /// 判断是 DWG 还是 DXF。
@@ -108,6 +263,47 @@ pub fn detect_format(bytes: &[u8]) -> &'static str {
         return "dwg";
     }
     "dxf"
+}
+
+/// 布局信息（读侧内部用；名字借用自 Layout 对象）。
+struct LayoutInfo<'a> {
+    name: &'a str,
+    tab_order: i16,
+    paper_width: f64,
+    paper_height: f64,
+    flags: i16,
+    plot_rotation: i16,
+    /// 该布局背后的图纸空间块记录句柄
+    block_record: Handle,
+}
+
+/// 收集所有布局，按 `tab_order` 排序（`Model` 排在最前但不进 `layouts`）。
+fn collect_layouts(doc: &CadDocument) -> Vec<LayoutInfo<'_>> {
+    let mut layouts: Vec<LayoutInfo<'_>> = doc
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            ObjectType::Layout(layout) => Some(LayoutInfo {
+                name: layout.name.as_str(),
+                tab_order: layout.tab_order,
+                paper_width: layout.paper_width,
+                paper_height: layout.paper_height,
+                flags: layout.flags,
+                plot_rotation: layout.plot_rotation,
+                block_record: layout.block_record,
+            }),
+            _ => None,
+        })
+        .collect();
+    layouts.sort_by(|left, right| {
+        let left_model = left.name.eq_ignore_ascii_case("Model");
+        let right_model = right.name.eq_ignore_ascii_case("Model");
+        right_model
+            .cmp(&left_model)
+            .then(left.tab_order.cmp(&right.tab_order))
+            .then(left.name.cmp(right.name))
+    });
+    layouts
 }
 
 /// 核心实现（不依赖 wasm 运行时，因此可在原生环境直接测试）。
@@ -139,34 +335,232 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
 
     let layers: Vec<&str> = doc.layers.iter().map(|layer| layer.name.as_str()).collect();
     let insunits = (doc.header.insertion_units != 0).then_some(doc.header.insertion_units);
+    let layouts = collect_layouts(&doc);
+
+    // 块记录名 ↔ 句柄；同时挑出 xref 块。
+    let mut record_names: HashMap<Handle, &str> = HashMap::new();
+    let mut xref_blocks: Vec<&BlockRecord> = Vec::new();
+    for record in doc.block_records.iter() {
+        record_names.insert(record.handle, record.name.as_str());
+        if record.flags.is_xref || record.flags.is_xref_overlay {
+            xref_blocks.push(record);
+        }
+    }
+    let xref_names: HashSet<&str> = xref_blocks
+        .iter()
+        .map(|record| record.name.as_str())
+        .collect();
+
+    // 块定义 / 外部参照的图元只出现在 `blocks` / `xrefs` 里，不能混进顶层
+    // `entities`（模型空间与图纸空间才是绘图层）。
+    let mut block_entity_handles: HashSet<u64> = HashSet::new();
+    for record in doc.block_records.iter() {
+        if record.is_model_space() || record.is_paper_space() {
+            continue;
+        }
+        for handle in &record.entity_handles {
+            block_entity_handles.insert(handle.value());
+        }
+    }
+
+    // 图纸空间图元的句柄 → 布局名（供图元的 `layout` 字段）。
+    let mut paper_layouts: HashMap<Handle, &str> = HashMap::new();
+    for layout in &layouts {
+        if !layout.name.eq_ignore_ascii_case("Model") {
+            paper_layouts.insert(layout.block_record, layout.name);
+        }
+    }
+    let mut handle_layout: HashMap<u64, &str> = HashMap::new();
+    for record in doc.block_records.iter() {
+        let Some(name) = paper_layouts.get(&record.handle) else {
+            continue;
+        };
+        for handle in &record.entity_handles {
+            handle_layout.insert(handle.value(), name);
+        }
+    }
+
+    // 外部参照的第一次 INSERT 提供插入变换。
+    let mut xref_inserts: HashMap<&str, &Insert> = HashMap::new();
+    for entity in doc.entities() {
+        if let EntityType::Insert(insert) = entity {
+            if xref_names.contains(insert.block_name.as_str()) {
+                xref_inserts
+                    .entry(insert.block_name.as_str())
+                    .or_insert(insert);
+            }
+        }
+    }
 
     let iterator = doc.entities();
     let mut entities = Vec::with_capacity(iterator.size_hint().0);
     let mut skipped = 0usize;
     let mut bbox = BBox2::new();
+    // 已收录实体的句柄：用于最后兜底（不属于任何块记录的孤儿图元）
+    let mut seen: HashSet<u64> = HashSet::new();
 
+    let mut handle_index: HashMap<u64, usize> = HashMap::new();
     for entity in iterator {
-        let flat = flatten(entity);
+        if block_entity_handles.contains(&entity.common().handle.value()) {
+            continue;
+        }
+        let mut flat = flatten(entity);
+        // 外部参照的 INSERT 由 `xrefs` 表达（含插入变换），不再重复出现在图元里。
+        if flat.kind == "insert"
+            && flat
+                .block_name
+                .is_some_and(|name| xref_names.contains(name))
+        {
+            continue;
+        }
+        // 图纸空间整体视口（id=1）是布局的纸框，不是用户视口。
+        if flat.kind == "viewport" && flat.viewport_id == Some(1) {
+            continue;
+        }
         if flat.kind == "other" {
             skipped += 1;
         }
-        // 包围盒只看 xy：既有六种 kind 仍只按 `points` 计算（行为不变），
-        // 新 kind 没有 `points`，用 `points3d` / `loops` 补上。
-        bbox.include_pairs(&flat.points, 2);
-        if let Some(points3d) = &flat.points3d {
-            bbox.include_pairs(points3d, 3);
+        // 图纸空间图元带上所属布局名；模型/块定义里的图元留空。
+        if let Some(name) = handle_layout.get(&entity.common().handle.value()) {
+            flat.layout = Some(*name);
         }
-        if let Some(loops) = &flat.loops {
-            for ring in loops {
-                for point in ring {
-                    bbox.include_xy(point[0], point[1]);
-                }
-            }
-        }
+        include_bbox(&mut bbox, &flat);
+        let handle = entity.common().handle.value();
+        seen.insert(handle);
+        handle_index.insert(handle, entities.len());
         entities.push(flat);
     }
 
-    let bbox = if entities.is_empty() {
+    // 兜底：不属于模型空间 / 图纸空间 / 任何块定义的图元也要出现（不静默丢）。
+    for entity in doc.entities() {
+        let handle_value = entity.common().handle.value();
+        if seen.contains(&handle_value) || block_entity_handles.contains(&handle_value) {
+            continue;
+        }
+        let flat = flatten(entity);
+        if flat.kind == "insert"
+            && flat
+                .block_name
+                .is_some_and(|name| xref_names.contains(name))
+        {
+            continue;
+        }
+        if flat.kind == "viewport" && flat.viewport_id == Some(1) {
+            continue;
+        }
+        if flat.kind == "other" {
+            skipped += 1;
+        }
+        let mut flat = flat;
+        if let Some(name) = handle_layout.get(&entity.common().handle.value()) {
+            flat.layout = Some(*name);
+        }
+        include_bbox(&mut bbox, &flat);
+        let handle = entity.common().handle.value();
+        handle_index.insert(handle, entities.len());
+        entities.push(flat);
+    }
+
+    // ── 块定义 ──────────────────────────────────────────────
+    let mut blocks: Vec<BlockJson<'_>> = Vec::new();
+    for record in doc.block_records.iter() {
+        if record.is_model_space() || record.is_paper_space() {
+            continue;
+        }
+        if record.flags.is_xref || record.flags.is_xref_overlay {
+            continue;
+        }
+        let mut block_entities = Vec::new();
+        for handle in &record.entity_handles {
+            let Some(entity) = doc.get_entity(*handle) else {
+                continue;
+            };
+            let flat = flatten(entity);
+            if flat.kind == "other" {
+                skipped += 1;
+            }
+            include_bbox(&mut bbox, &flat);
+            block_entities.push(flat);
+        }
+        blocks.push(BlockJson {
+            name: record.name.as_str(),
+            base_point: [
+                record.base_point.x,
+                record.base_point.y,
+                record.base_point.z,
+            ],
+            description: record.description.as_str(),
+            anonymous: record.flags.anonymous
+                || (record.name.starts_with('*')
+                    && !record.is_model_space()
+                    && !record.is_paper_space()),
+            entities: block_entities,
+        });
+    }
+
+    // ── 外部参照表 ──────────────────────────────────────────
+    let mut xrefs: Vec<XrefJson<'_>> = Vec::new();
+    for record in &xref_blocks {
+        let insert = xref_inserts.get(record.name.as_str());
+        xrefs.push(XrefJson {
+            name: record.name.as_str(),
+            path: record.xref_path.as_str(),
+            insert_point: insert.map(|insert| {
+                [
+                    insert.insert_point.x,
+                    insert.insert_point.y,
+                    insert.insert_point.z,
+                ]
+            }),
+            scale: insert.and_then(|insert| {
+                let scale = [insert.x_scale(), insert.y_scale(), insert.z_scale()];
+                (scale != [1.0, 1.0, 1.0]).then_some(scale)
+            }),
+            rotation: insert.and_then(|insert| (insert.rotation != 0.0).then_some(insert.rotation)),
+            overlay: record.flags.is_xref_overlay,
+            unloaded: record.flags.is_xref_unloaded,
+        });
+    }
+
+    // ── 命名编组（ACAD_GROUP 字典：键是组名，值是 GROUP 对象）────────
+    let mut groups: Vec<GroupJson<'_>> = Vec::new();
+    if let Some(ObjectType::Dictionary(dictionary)) = doc
+        .objects
+        .get(&doc.header.acad_group_dict_handle)
+        .map(|object| object)
+    {
+        for (name, handle) in &dictionary.entries {
+            let Some(ObjectType::Group(group)) = doc.objects.get(handle) else {
+                continue;
+            };
+            let members: Vec<usize> = group
+                .entities
+                .iter()
+                .filter_map(|handle| handle_index.get(&handle.value()).copied())
+                .collect();
+            groups.push(GroupJson {
+                name: name.as_str(),
+                description: group.description.as_str(),
+                unselectable: !group.selectable,
+                entities: members,
+            });
+        }
+    }
+
+    let layouts_out: Vec<LayoutJson<'_>> = layouts
+        .iter()
+        .filter(|layout| !layout.name.eq_ignore_ascii_case("Model"))
+        .map(|layout| LayoutJson {
+            name: layout.name,
+            tab_order: layout.tab_order,
+            paper_width: layout.paper_width,
+            paper_height: layout.paper_height,
+            flags: layout.flags,
+            plot_rotation: layout.plot_rotation,
+        })
+        .collect();
+
+    let bbox = if entities.is_empty() && blocks.iter().all(|block| block.entities.is_empty()) {
         None
     } else {
         Some([bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y])
@@ -179,9 +573,27 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
         bbox,
         skipped,
         insunits,
+        blocks,
+        layouts: layouts_out,
+        xrefs,
+        groups,
     };
 
     serde_json::to_string(&payload).map_err(|e| format!("序列化失败: {e}"))
+}
+
+fn include_bbox(bbox: &mut BBox2, flat: &EntityJson<'_>) {
+    bbox.include_pairs(&flat.points, 2);
+    if let Some(points3d) = &flat.points3d {
+        bbox.include_pairs(points3d, 3);
+    }
+    if let Some(loops) = &flat.loops {
+        for ring in loops {
+            for point in ring {
+                bbox.include_xy(point[0], point[1]);
+            }
+        }
+    }
 }
 
 /// 二维包围盒累加器。初值取反向无穷，最后原样交给调用方（与既有行为一致）。
@@ -287,6 +699,9 @@ fn flatten(entity: &EntityType) -> EntityJson<'_> {
         EntityType::Polyline(polyline) => legacy_polyline_json(polyline),
         EntityType::Face3D(face) => face3d_json(face),
         EntityType::Hatch(hatch) => hatch_json(hatch),
+        EntityType::Insert(insert) => insert_json(insert),
+        EntityType::Viewport(viewport) => viewport_json(viewport),
+        EntityType::Dimension(dimension) => dimension_json(dimension),
         other => EntityJson {
             kind: "other",
             raw_type: type_name(other),
@@ -294,6 +709,152 @@ fn flatten(entity: &EntityType) -> EntityJson<'_> {
             ..EntityJson::default()
         },
     }
+}
+
+fn insert_json(insert: &Insert) -> EntityJson<'_> {
+    let scale = [insert.x_scale(), insert.y_scale(), insert.z_scale()];
+    EntityJson {
+        kind: "insert",
+        raw_type: "INSERT",
+        layer: &insert.common.layer,
+        points: vec![insert.insert_point.x, insert.insert_point.y],
+        points3d: Some(vec![
+            insert.insert_point.x,
+            insert.insert_point.y,
+            insert.insert_point.z,
+        ]),
+        block_name: Some(insert.block_name.as_str()),
+        scale: (scale != [1.0, 1.0, 1.0]).then_some(scale),
+        rotation: (insert.rotation != 0.0).then_some(insert.rotation),
+        attributes: attributes_json(&insert.attributes),
+        ..EntityJson::default()
+    }
+}
+
+fn attributes_json<'a>(attributes: &'a [AttributeEntity]) -> Option<Vec<AttributeJson<'a>>> {
+    if attributes.is_empty() {
+        return None;
+    }
+    Some(
+        attributes
+            .iter()
+            .map(|attribute| AttributeJson {
+                tag: attribute.tag.as_str(),
+                value: attribute.value.as_str(),
+            })
+            .collect(),
+    )
+}
+
+fn viewport_json(viewport: &Viewport) -> EntityJson<'_> {
+    EntityJson {
+        kind: "viewport",
+        raw_type: "VIEWPORT",
+        layer: &viewport.common.layer,
+        points: vec![viewport.center.x, viewport.center.y],
+        elevation: Some(viewport.center.z),
+        width: Some(viewport.width),
+        height: Some(viewport.height),
+        view_center: Some([viewport.view_center.x, viewport.view_center.y]),
+        view_height: Some(viewport.view_height),
+        viewport_id: Some(viewport.id),
+        locked: viewport.status.locked,
+        ..EntityJson::default()
+    }
+}
+
+fn dimension_json(dimension: &Dimension) -> EntityJson<'_> {
+    let base = dimension.base();
+    match dimension {
+        Dimension::Linear(linear) => EntityJson {
+            kind: "dimension",
+            raw_type: "DIMENSION",
+            layer: &base.common.layer,
+            points3d: Some(dimension_points(
+                linear.first_point,
+                linear.second_point,
+                linear.definition_point,
+            )),
+            text: (!base.text.is_empty()).then_some(base.text.as_str()),
+            rotation: rot(&linear.rotation),
+            ..dimension_base_json(base, "linear")
+        },
+        Dimension::Aligned(aligned) => EntityJson {
+            kind: "dimension",
+            raw_type: "DIMENSION",
+            layer: &base.common.layer,
+            points3d: Some(dimension_points(
+                aligned.first_point,
+                aligned.second_point,
+                aligned.definition_point,
+            )),
+            text: (!base.text.is_empty()).then_some(base.text.as_str()),
+            ..dimension_base_json(base, "aligned")
+        },
+        // 其它子类型（半径/直径/角度/坐标/弧长）暂不进入契约：
+        // 如实归 `other` + `skipped`，而不是假装读到了。
+        _ => EntityJson {
+            kind: "other",
+            raw_type: "DIMENSION",
+            layer: &base.common.layer,
+            ..EntityJson::default()
+        },
+    }
+}
+
+/// `dimension` 的共用字段。
+fn dimension_base_json<'a>(
+    base: &'a acadrust::entities::DimensionBase,
+    kind: &'static str,
+) -> EntityJson<'a> {
+    EntityJson {
+        dim_type: Some(kind),
+        text_point: Some([
+            base.text_middle_point.x,
+            base.text_middle_point.y,
+            base.text_middle_point.z,
+        ]),
+        measurement: Some(base.actual_measurement),
+        style: (!base.style_name.is_empty()).then_some(base.style_name.as_str()),
+        attachment: Some(attachment_code(base.attachment_point)),
+        text_rotation: (base.text_rotation != 0.0).then_some(base.text_rotation),
+        ..EntityJson::default()
+    }
+}
+
+fn dimension_points(first: Vector3, second: Vector3, definition: Vector3) -> Vec<f64> {
+    vec![
+        first.x,
+        first.y,
+        first.z,
+        second.x,
+        second.y,
+        second.z,
+        definition.x,
+        definition.y,
+        definition.z,
+    ]
+}
+
+fn attachment_code(attachment: acadrust::entities::AttachmentPointType) -> i16 {
+    use acadrust::entities::AttachmentPointType as A;
+    match attachment {
+        A::TopLeft => 1,
+        A::TopCenter => 2,
+        A::TopRight => 3,
+        A::MiddleLeft => 4,
+        A::MiddleCenter => 5,
+        A::MiddleRight => 6,
+        A::BottomLeft => 7,
+        A::BottomCenter => 8,
+        A::BottomRight => 9,
+    }
+}
+
+/// 读侧没有"尺寸线方向"这个字段名，但 `rotation` 与 insert 的旋转同名；
+/// 这里给 `dimension` 的 `rotation` 一个不会与 `..Default` 打架的构造入口。
+fn rot(rotation: &f64) -> Option<f64> {
+    (*rotation != 0.0).then_some(*rotation)
 }
 
 fn lwpolyline_json(polyline: &LwPolyline) -> EntityJson<'_> {
@@ -675,6 +1236,9 @@ fn layer_of(entity: &EntityType) -> &str {
         EntityType::Polyline(e) => &e.common.layer,
         EntityType::Polyline2D(e) => &e.common.layer,
         EntityType::Polyline3D(e) => &e.common.layer,
+        EntityType::Insert(e) => &e.common.layer,
+        EntityType::Viewport(e) => &e.common.layer,
+        EntityType::Dimension(e) => &e.base().common.layer,
         _ => "0",
     }
 }
@@ -690,6 +1254,8 @@ fn type_name(entity: &EntityType) -> &'static str {
         EntityType::Polyline3D(_) => "POLYLINE",
         EntityType::Dimension(_) => "DIMENSION",
         EntityType::Hatch(_) => "HATCH",
+        EntityType::Insert(_) => "INSERT",
+        EntityType::Viewport(_) => "VIEWPORT",
         _ => "UNKNOWN",
     }
 }

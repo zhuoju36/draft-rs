@@ -1,6 +1,7 @@
 # DXF / DWG → 扁平图元 JSON：字段契约
 
-> 状态：**P6.2 / P6.3 前置已落地**（面导入 / 真实 Z / 闭合多段线）
+> 状态：**P317 已落地**（块 / 布局与视口 / 外部参照 / 编组 / DIMENSION；
+> P6.2 / P6.3 的面导入 / 真实 Z / 闭合多段线保持不变）
 > 实现：`crates/draft-io/src/read.rs`（读）、`write.rs`（写）
 > 出口：`read_drawing(bytes, format) -> JSON`（wasm 签名不变）
 > 适用范围：`draft-io` 的 JSON 契约，也是 bio `ctx.draft` 的输入格式
@@ -213,4 +214,122 @@ HATCH 不输出 `points`，只输出 `loops`——每个边界路径（含 islan
   只输出 OCS 坐标（圆/弧只额外输出 `normal`，由调用方决定是否变换）。
 * HATCH 的部分环丢弃不单独计数；样条边界只认拟合点。
 * 弧的弦离散步长固定 10°，未按图纸精度自适应。
-* `other` 里的 MTEXT / SPLINE / ELLIPSE / INSERT / DIMENSION 等仍未展开。
+* `other` 里的 MTEXT / SPLINE / ELLIPSE 仍未展开（INSERT / 尺寸标注已在 P317 展开）。
+
+---
+
+# P317：块 / 布局 / 视口 / 外部参照 / 编组 / DIMENSION
+
+P317 把 CAD 里"会话级"的四类对象落进 DXF 契约。它们全部是**新增的可选
+顶层字段或新 kind**：旧调用方（只认 `entities` / `points`）行为不变。
+
+## 顶层新增字段
+
+```jsonc
+{
+  "format": "dxf",
+  "layers": ["0", "梁", "标注"],
+  "entities": [ /* 模型空间 + 图纸空间图元；块定义内部图元不在这里 */ ],
+
+  "blocks": [                       // 可选；BLOCKS 段（不含 Model/Paper 与 xref）
+    {
+      "name": "GIRDER",
+      "basePoint": [1.0, 2.0, 0.0],
+      "description": "梁截面",       // 可选
+      "anonymous": false,           // 可选；*D1 / *U2 这类匿名块为 true
+      "entities": [ /* 与顶层同构的扁平图元 */ ]
+    }
+  ],
+
+  "layouts": [                      // 可选；图纸空间布局（不含 Model）
+    { "name": "Sheet2", "tabOrder": 2, "paperWidth": 420, "paperHeight": 297,
+      "flags": 0, "plotRotation": 0 }
+  ],
+
+  "xrefs": [                        // 可选；带 xref 标志的块记录 + 第一个 INSERT
+    { "name": "XREF_PLAN", "path": "plan.dxf",
+      "insertPoint": [0, 0, 0],     // 没有 INSERT 时省略
+      "scale": [1, 1, 1],           // 全 1 时省略
+      "rotation": 0.0,              // 0 时省略
+      "overlay": false, "unloaded": false }
+  ],
+
+  "groups": [                       // 可选；ACAD_GROUP 字典
+    { "name": "GRP1", "description": "测试编组",
+      "unselectable": false,
+      "entities": [0, 1, 2] }       // 顶层 entities 的**下标**
+  ]
+}
+```
+
+### 为什么编组成员用下标
+
+DXF 的 GROUP 用**句柄**（组码 340）指向实体，但句柄在每次写出时会被重新
+分配；下标在"读入 → 写出 → 再读入"里稳定，新建图元也天然有下标。契约因此
+选下标，写出时在下标 → 新句柄之间做一次映射。
+
+## 图元通用新增字段
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `layout` | `string?` | 所属布局名（仅图纸空间图元）；缺省 = 模型空间 |
+| `blockName` | `string?` | `insert` 引用的块名 |
+| `scale` | `[x,y,z]?` | `insert` 的比例；全 1 时不写 |
+| `rotation` | `number?` | `insert` 的旋转角（弧度）/ `dimension` 的尺寸线方向 |
+| `attributes` | `{tag,value}[]?` | `insert` 的块属性（ATTRIB） |
+| `dimType` | `"linear"\|"aligned"?` | `dimension` 的子类型 |
+| `textPoint` | `[x,y,z]?` | `dimension` 文字中点（WCS） |
+| `measurement` | `number?` | `dimension` 实测值（DXF 组码 42） |
+| `style` | `string?` | `dimension` 的标注样式名 |
+| `attachment` | `number?` | `dimension` 文字附着点（1–9） |
+| `textRotation` | `number?` | `dimension` 文字旋转角（弧度） |
+| `width` / `height` | `number?` | `viewport` 纸面宽高 |
+| `viewCenter` | `[x,y]?` | `viewport` 模型视图中心 |
+| `viewHeight` | `number?` | `viewport` 模型可见高度（模型单位） |
+| `viewportId` | `number?` | `viewport` 的 DXF 视口编号（≥2） |
+| `locked` | `true?` | `viewport` 被锁定 |
+
+## 新 kind
+
+| kind | raw_type | `points` | 说明 |
+|---|---|---|---|
+| `insert` | `INSERT` | `[x, y]` 插入点 | `points3d` 带真实 Z；`blockName` 必填 |
+| `dimension` | `DIMENSION` | 无 | `points3d` = 第一/第二/尺寸线定义点（9 分量）；`dimType` 为 `linear` 或 `aligned` |
+| `viewport` | `VIEWPORT` | `[cx, cy]` 纸面中心 | 只在 `layout` 里出现；`id == 1` 的纸框视口**不输出** |
+
+### 图元归属
+
+* 模型空间图元：`layout` 缺省。
+* 图纸空间图元：`layout` = 布局名。
+* 块定义内部图元：只出现在 `blocks[].entities`，**不**混进顶层 `entities`。
+* 外部参照的 `INSERT`：只出现在 `xrefs[]`（含插入变换），**不**重复进
+  `entities`；xref 块也不进 `blocks`。
+
+## 写出行为
+
+* `blocks` / `layouts` / `xrefs` / `groups` 缺省时按旧行为写出（只有模型空间）。
+* 一旦给了 `layouts`，输入没声明的默认布局 `Layout1` 会被移除（不凭空多一页）。
+* 图元带 `layout` 时写到对应布局；布局不存在 → **报错**（不悄悄丢）。
+* `xrefs` 只登记参照表 + 一个 INSERT，不解析/不合并被参照文件的内容
+  （参照内容由调用方另行读取，这与"外部参照"的语义一致）。
+* `insert` 引用了不存在的块仍会写出（DXF 允许悬空引用），但回读会如实保留
+  `insert`——不伪造块定义。
+
+## 不支持 / 限制（如实报告）
+
+| 项 | 行为 |
+|---|---|
+| DIMENSION 的 `radius` / `diameter` / `angular` / `ordinate` / `arc` / `largeRadial` | 读入归 `other`（`raw_type: "DIMENSION"`）并计入 `skipped`；写出报错 |
+| MTEXT / SPLINE / ELLIPSE / LEADER / 3D 实体等 | 读入 `other` + `skipped`；写出报错 |
+| 块定义的**动态块**参数/可见性状态 | 不进入契约（匿名状态块按普通块保留几何） |
+| xref 的**多重插入** | 只保留第一个 INSERT 的变换 |
+| xref 的 **unloaded（卸载）标志** | DXF 的 BLOCK_RECORD 没有等价位（DWG 的 `is_loaded` 不在 DXF 里）；写出会忽略，读回恒为「加载」。卸载属于会话级状态 |
+| 编组引用了不在顶层 `entities` 的图元（如块内图元） | 该成员被丢弃（不报错；DXF 里本来也不允许跨块组） |
+| 布局纸张尺寸 | 读自 PlotSettings；文件没写时为 0（不猜） |
+| DWG 写出 | 仍不支持（只写 DXF R2000） |
+
+## P317 测试
+
+* `crates/draft-io/tests/schema_blocks.rs`：块+INSERT+属性 / 布局+视口 /
+  外部参照 / 编组 / 线性+对齐 DIMENSION / 二次往返稳定 / 不支持类型显式报错。
+* `scripts/wasm-smoke.mjs`：同一组用例走 wasm 产物（`pkg/`）。

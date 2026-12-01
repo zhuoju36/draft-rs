@@ -102,6 +102,104 @@ assert.deepEqual(reloadedPolyline.bulges, polyline.bulges)
 const reloadedHatch = find(reloaded, 'hatch')
 assert.deepEqual(reloadedHatch.loops, hatch.loops, 'HATCH 边界环应往返保持')
 
+// ── 3. P317：块 / 布局 / 视口 / 外部参照 / 编组 / DIMENSION ──
+const p317 = {
+  layers: ['0', '梁', '标注'],
+  entities: [
+    {
+      kind: 'insert',
+      layer: '0',
+      blockName: 'GIRDER',
+      points: [1000, 2000],
+      scale: [2, 3, 1],
+      rotation: 0.5,
+      attributes: [{ tag: 'NO', value: 'B1' }],
+    },
+    {
+      kind: 'dimension',
+      layer: '标注',
+      dimType: 'linear',
+      points3d: [0, 0, 0, 1000, 0, 0, 0, -200, 0],
+      text: '1000',
+      measurement: 1000,
+      style: 'Standard',
+    },
+    {
+      kind: 'viewport',
+      layer: '0',
+      layout: 'Sheet2',
+      points: [210, 148.5],
+      width: 400,
+      height: 280,
+      viewCenter: [5000, 3000],
+      viewHeight: 2800,
+      viewportId: 2,
+    },
+  ],
+  blocks: [
+    {
+      name: 'GIRDER',
+      basePoint: [1, 2, 0],
+      description: '梁截面',
+      entities: [
+        { kind: 'line', layer: '梁', points: [0, 0, 100, 0] },
+        { kind: 'circle', layer: '0', points: [50, 20, 10] },
+      ],
+    },
+  ],
+  layouts: [{ name: 'Sheet2', tabOrder: 2, paperWidth: 420, paperHeight: 297 }],
+  xrefs: [{ name: 'XREF_PLAN', path: 'plan.dxf', insertPoint: [0, 0, 0] }],
+  groups: [{ name: 'GRP1', description: '测试编组', entities: [0, 1, 2] }],
+}
+const p317Bytes = io.write_dxf(JSON.stringify(p317))
+assert.ok(p317Bytes instanceof Uint8Array && p317Bytes.length > 0, 'P317 写出应返回非空字节')
+const p317Back = JSON.parse(io.read_drawing(p317Bytes, 'dxf'))
+
+assert.equal(p317Back.blocks?.length, 1, '块定义应往返')
+assert.equal(p317Back.blocks[0].name, 'GIRDER')
+assert.equal(p317Back.blocks[0].entities.length, 2, '块定义内部图元应保留')
+assert.equal(p317Back.entities.length, 3, '块定义图元不能混进顶层 entities')
+assert.equal(
+  p317Back.entities.filter((entity) => entity.kind === 'insert').length,
+  1,
+  'INSERT 应往返',
+)
+assert.deepEqual(
+  p317Back.entities.find((entity) => entity.kind === 'insert').attributes,
+  [{ tag: 'NO', value: 'B1' }],
+  '块属性应往返',
+)
+assert.equal(p317Back.entities.find((entity) => entity.kind === 'dimension').dimType, 'linear')
+assert.equal(p317Back.entities.find((entity) => entity.kind === 'dimension').text, '1000')
+assert.equal(p317Back.layouts?.length, 1, '布局应往返')
+assert.equal(p317Back.layouts[0].name, 'Sheet2')
+assert.equal(p317Back.layouts[0].paperWidth, 420)
+const p317Viewport = p317Back.entities.find((entity) => entity.kind === 'viewport')
+assert.equal(p317Viewport.layout, 'Sheet2', '视口应属于 Sheet2')
+assert.equal(p317Viewport.viewHeight, 2800)
+assert.equal(p317Back.xrefs?.length, 1, '外部参照应往返')
+assert.equal(p317Back.xrefs[0].path, 'plan.dxf')
+assert.equal(p317Back.groups?.length, 1, '编组应往返')
+assert.equal(p317Back.groups[0].name, 'GRP1')
+assert.deepEqual(p317Back.groups[0].entities, [0, 1, 2], '编组成员下标应往返')
+
+// 再写一遍再读：契约必须稳定
+const p317Again = JSON.parse(io.read_drawing(io.write_dxf(JSON.stringify(p317Back)), 'dxf'))
+assert.deepEqual(p317Again.entities, p317Back.entities, 'P317 二次往返的图元应稳定')
+assert.deepEqual(p317Again.blocks, p317Back.blocks, 'P317 二次往返的块应稳定')
+assert.deepEqual(p317Again.groups, p317Back.groups, 'P317 二次往返的编组应稳定')
+assert.deepEqual(p317Again.layouts, p317Back.layouts, 'P317 二次往返的布局应稳定')
+assert.deepEqual(p317Again.xrefs, p317Back.xrefs, 'P317 二次往返的参照应稳定')
+
+// 不支持的 kind 必须报错，不能静默丢
+let rejected = false
+try {
+  io.write_dxf(JSON.stringify({ entities: [{ kind: 'spline', layer: '0', points: [] }] }))
+} catch {
+  rejected = true
+}
+assert.ok(rejected, '不支持的 kind 必须写出报错')
+
 // ── 3. 报告 ───────────────────────────────────────────────
 const wasmPath = resolve(modulePath, '..', 'draft_io_bg.wasm')
 const wasmSize = statSync(wasmPath).size
@@ -111,4 +209,8 @@ console.log(`  wasm:   ${(wasmSize / 1024 / 1024).toFixed(2)} MB (${wasmSize} by
 console.log(
   `  entities: ${drawing.entities.length}，hatch loops: ${hatch.loops.length}，` +
     `3DFACE 顶点: ${face.points3d.length / 3}，insunits: ${drawing.insunits}`,
+)
+console.log(
+  `  P317: blocks=${p317Back.blocks.length}，layouts=${p317Back.layouts.length}，` +
+    `xrefs=${p317Back.xrefs.length}，groups=${p317Back.groups.length}`,
 )

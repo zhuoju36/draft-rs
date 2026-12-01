@@ -94,6 +94,11 @@ read_drawing(bytes, format) -> JSON
 等新信息都是**可选字段**或新 kind（`polyline3d` / `face3d` / `hatch`），
 旧调用方不受影响。
 
+P317 起，块定义 / 布局与视口 / 外部参照 / 命名编组 / 线性与对齐 DIMENSION
+也进入契约：新增顶层 `blocks` / `layouts` / `xrefs` / `groups` 与 kind
+`insert` / `viewport` / `dimension`。**未支持的图元/子类型一律显式报错或计入
+`skipped`**，不静默丢弃；不支持的范围见契约文档的「不支持 / 限制」一节。
+
 **为什么返回 JSON 而不是 TypedArray**：最小实现阶段图元种类多、字段差异大，
 JSON 的接线成本远低于逐类型手写绑定。契约稳定后换编码不改接口形状。
 
