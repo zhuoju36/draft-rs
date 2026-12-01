@@ -18,7 +18,7 @@ use acadrust::entities::{
 use acadrust::io::dxf::DxfWriter;
 use acadrust::objects::{Group, ObjectType};
 use acadrust::tables::{BlockRecord, Layer};
-use acadrust::types::{Handle, Vector2, Vector3};
+use acadrust::types::{Color, Handle, Vector2, Vector3};
 use serde::Deserialize;
 
 /// 写入用的块属性。
@@ -167,11 +167,30 @@ struct InGroup<'a> {
     entities: Vec<usize>,
 }
 
+/// 写入用的图层颜色（P325，与读出的 `LayerColorJson` 对齐）。
+///
+/// `aci` 优先：用户在 CAD 里选的是"索引色 1"这类语义，写回真彩色会把它变成
+/// 一个"看起来一样但不再是索引色"的图层。只有拿到 `rgb`（自定义颜色）时才
+/// 写 `420` 真彩色。
+#[derive(Deserialize)]
+struct InLayerColor<'a> {
+    #[serde(borrow)]
+    name: &'a str,
+    /// ACAD 索引色（1–255）
+    #[serde(default)]
+    aci: Option<u8>,
+    /// 显示色 `#rrggbb`
+    #[serde(default, borrow)]
+    rgb: Option<&'a str>,
+}
+
 /// 写入用的图纸。
 #[derive(Deserialize)]
 struct InDrawing<'a> {
     #[serde(default, borrow)]
     layers: Vec<&'a str>,
+    #[serde(default, rename = "layerColors")]
+    layer_colors: Vec<InLayerColor<'a>>,
     #[serde(borrow)]
     entities: Vec<InEntity<'a>>,
     /// `$INSUNITS`；缺省不写。
@@ -222,6 +241,41 @@ fn push_layer<'a>(name: &'a str, names: &mut Vec<&'a str>) {
     }
 }
 
+/// `#rrggbb` → RGB。格式不认识就返回 `None`：不猜颜色，交给调用方决定
+/// （当前调用方按"颜色无效 → 保持默认色"处理，图层本身仍然写出）。
+fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
+    let value = text.strip_prefix('#')?;
+    if value.len() != 6 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(value.get(range).unwrap_or_default(), 16)
+    };
+    Some((channel(0..2).ok()?, channel(2..4).ok()?, channel(4..6).ok()?))
+}
+
+/// 把输入的图层颜色应用到已建好的图层表。
+///
+/// 名字找不到就跳过：图层表已经包含"图纸自带 + 图元实际用到"的全部名字，
+/// 一个颜色条目指向不存在的图层说明输入本身不一致；这里不新增图层，
+/// 也不静默改别的图层颜色。
+fn apply_layer_colors(document: &mut CadDocument, colors: &[InLayerColor<'_>]) {
+    for entry in colors {
+        let Some(layer) = document.layers.get_mut(entry.name) else {
+            continue;
+        };
+        match entry.aci {
+            // 索引色优先：写回 `62`，与用户在 CAD 里选的语义一致。
+            Some(index) if (1..=255).contains(&index) => layer.color = Color::Index(index),
+            _ => {
+                if let Some((r, g, b)) = entry.rgb.and_then(parse_hex_color) {
+                    layer.color = Color::Rgb { r, g, b };
+                }
+            }
+        }
+    }
+}
+
 /// 把扁平 JSON 写成 DXF（ASCII，R2000）。
 ///
 /// 未识别的 `kind` 会**报错而不是静默丢弃**——静默丢图元比报错危险得多。
@@ -253,6 +307,8 @@ pub fn write_dxf_json(json: &str) -> Result<Vec<u8>, String> {
             .layers
             .add_or_replace(Layer::new((*name).to_string()));
     }
+    // P325：图层颜色在图层表建好之后再应用（add_or_replace 会重置成默认白）。
+    apply_layer_colors(&mut document, &input.layer_colors);
 
     // ── 布局：按输入重建（默认的 Layout1 在输入没提及时移除）────────
     let declared_layouts: Vec<&str> = input.layouts.iter().map(|layout| layout.name).collect();

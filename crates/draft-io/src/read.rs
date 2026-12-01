@@ -25,8 +25,8 @@ use acadrust::entities::{
 use acadrust::io::dwg::DwgReader;
 use acadrust::io::dxf::DxfReader;
 use acadrust::objects::ObjectType;
-use acadrust::tables::BlockRecord;
-use acadrust::types::{Handle, Vector2, Vector3};
+use acadrust::tables::{BlockRecord, Layer};
+use acadrust::types::{aci_to_rgb, Color, Handle, Vector2, Vector3};
 use serde::Serialize;
 
 /// 弧段按弦离散时每段的最大圆心角（10°）。
@@ -222,6 +222,56 @@ struct GroupJson<'a> {
     entities: Vec<usize>,
 }
 
+/// 图层颜色（P325）。
+///
+/// 同时给 `aci` 与 `rgb` 两个字段，各有各的用途：
+///
+///  * `aci` 是 DXF 组码 `62` 的**原始索引色**（1–255）。用户的图层颜色绝大多数
+///    是索引色，原样写回才能"读进来什么样、写出去什么样"；
+///  * `rgb` 是**可显示形式**（`#rrggbb`）：索引色按 ACAD 标准色表换算，真彩色
+///    （组码 `420`）原样给出。UI 因此不必自己维护 256 色表、也不可能与本模块
+///    的换算结果不一致。
+///
+/// 只有真彩色时没有 `aci`；`ByLayer` / `ByBlock` / `None`（畸形文件里偶见）
+/// 不输出——它们不是"某个颜色"。
+#[derive(Serialize)]
+struct LayerColorJson<'a> {
+    /// 图层名
+    name: &'a str,
+    /// ACAD 索引色（1–255）；真彩色时不写
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aci: Option<u8>,
+    /// 显示色 `#rrggbb`（小写）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rgb: Option<String>,
+}
+
+/// RGB → `#rrggbb`（小写十六进制）。
+fn rgb_hex(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// 取图层表里一个图层的颜色；不是"某个颜色"时返回 `None`。
+fn layer_color_entry(layer: &Layer) -> Option<LayerColorJson<'_>> {
+    match layer.color {
+        Color::Index(index) => {
+            // 0 是 ByBlock 的占位；真实图层色从 1 起。
+            let (r, g, b) = aci_to_rgb(index)?;
+            Some(LayerColorJson {
+                name: layer.name.as_str(),
+                aci: Some(index),
+                rgb: Some(rgb_hex(r, g, b)),
+            })
+        }
+        Color::Rgb { r, g, b } => Some(LayerColorJson {
+            name: layer.name.as_str(),
+            aci: None,
+            rgb: Some(rgb_hex(r, g, b)),
+        }),
+        Color::ByLayer | Color::None | Color::ByBlock => None,
+    }
+}
+
 /// 图纸的扁平表示。
 #[derive(Serialize)]
 struct DrawingJson<'a> {
@@ -229,6 +279,9 @@ struct DrawingJson<'a> {
     format: &'static str,
     /// 图层名（按文件顺序，借用自解析结果）
     layers: Vec<&'a str>,
+    /// 图层颜色（P325）；没有颜色的图层不出现，旧调用方忽略即可。
+    #[serde(rename = "layerColors", skip_serializing_if = "Vec::is_empty")]
+    layer_colors: Vec<LayerColorJson<'a>>,
     entities: Vec<EntityJson<'a>>,
     /// 二维包围盒 `[minx, miny, maxx, maxy]`；无图元时为 `null`
     bbox: Option<[f64; 4]>,
@@ -334,6 +387,9 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
     };
 
     let layers: Vec<&str> = doc.layers.iter().map(|layer| layer.name.as_str()).collect();
+    // P325：图层颜色与图层名用同一次遍历；借用 `doc.layers`，不复制图层名。
+    let layer_colors: Vec<LayerColorJson<'_>> =
+        doc.layers.iter().filter_map(layer_color_entry).collect();
     let insunits = (doc.header.insertion_units != 0).then_some(doc.header.insertion_units);
     let layouts = collect_layouts(&doc);
 
@@ -569,6 +625,7 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
     let payload = DrawingJson {
         format: resolved,
         layers,
+        layer_colors,
         entities,
         bbox,
         skipped,
