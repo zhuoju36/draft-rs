@@ -1,0 +1,113 @@
+name: Publish npm (@building-in-one/draft-wasm)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run only (do not actually upload to npm)'
+        type: boolean
+        default: true
+      dist_tag:
+        description: 'npm dist-tag (e.g. latest, alpha, next)'
+        type: string
+        default: 'latest'
+      version:
+        description: 'Optional version override (defaults to Cargo.toml or git tag)'
+        type: string
+        default: ''
+
+concurrency:
+  group: publish-npm-draft-wasm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build & publish @building-in-one/draft-wasm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Setup Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli (0.2.130)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+
+      - name: Build draft-io & draft-geom (Node.js & Web targets)
+        run: |
+          cargo build -p draft-io --target wasm32-unknown-unknown --release
+          wasm-bindgen --target nodejs \
+            --out-dir pkg \
+            --out-name draft_io \
+            target/wasm32-unknown-unknown/release/draft_io.wasm
+          wasm-bindgen --target web \
+            --out-dir pkg-web-io \
+            --out-name draft_io \
+            target/wasm32-unknown-unknown/release/draft_io.wasm
+
+          cargo build -p draft-geom --target wasm32-unknown-unknown --release
+          wasm-bindgen --target nodejs \
+            --out-dir pkg-geom \
+            --out-name draft_geom \
+            target/wasm32-unknown-unknown/release/draft_geom.wasm
+          wasm-bindgen --target web \
+            --out-dir pkg-web-geom \
+            --out-name draft_geom \
+            target/wasm32-unknown-unknown/release/draft_geom.wasm
+
+      - name: Run Node.js WASM smoke test
+        run: node scripts/wasm-smoke.mjs
+
+      - name: Prepare npm package directory
+        run: |
+          cat > pkg/VERSION.json <<EOF
+          {
+            "repo": "${{ github.repository }}",
+            "sha": "${{ github.sha }}",
+            "ref": "${{ github.ref_name }}",
+            "wasmBindgen": "0.2.130",
+            "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cp pkg/VERSION.json pkg-geom/VERSION.json
+          VERSION_ARG=""
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION_ARG="--version ${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION_ARG="--version ${{ github.ref_name }}"
+          fi
+          node scripts/prepare-npm-pkg.mjs $VERSION_ARG
+          npm pack --dry-run ./dist/npm
+
+      - name: Publish to npm
+        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "ERROR: secrets.NPM_TOKEN is empty."
+            exit 1
+          fi
+          npm publish ./dist/npm \
+            --access public \
+            --tag "${{ inputs.dist_tag || 'latest' }}" \
+            --provenance
