@@ -29,6 +29,9 @@ acadrust 的实体类型不出现在契约里（见 bio ADR-0011：不暴露第�
 {
   "format": "dxf",            // "dxf" | "dwg"
   "layers": ["0", "梁", "填充"],
+  "layerColors": [            // 可选；P325：有颜色的图层（没有颜色的图层不出现）
+    { "name": "梁", "aci": 1, "rgb": "#ff0000" }
+  ],
   "entities": [ /* 见下 */ ],
   "bbox": [0.0, 0.0, 10.0, 6.5], // [minX, minY, maxX, maxY]；无图元时为 null
   "skipped": 0,
@@ -40,6 +43,7 @@ acadrust 的实体类型不出现在契约里（见 bio ADR-0011：不暴露第�
 |---|---|---|
 | `format` | `"dxf"` \| `"dwg"` | 实际解析出的格式 |
 | `layers` | `string[]` | 图层名，按文件顺序 |
+| `layerColors` | `{name,aci?,rgb}[]?` | 图层颜色（P325）；`aci` 是 DXF 组码 62 的索引色（1–255），`rgb` 是可显示的 `#rrggbb`（索引色按 ACAD 标准色表换算）。没有颜色的图层不出现 |
 | `entities` | `Entity[]` | 图元列表，按文件顺序 |
 | `bbox` | `[number, number, number, number]` \| `null` | 二维包围盒；含 HATCH / 3DFACE 等新 kind 的 xy 范围 |
 | `skipped` | `number` | 无法处理的图元数（如实报告，不静默丢弃） |
@@ -159,6 +163,7 @@ HATCH 不输出 `points`，只输出 `loops`——每个边界路径（含 islan
 | `bulges` | `polyline` 每个顶点的 bulge（长度不足按 0） |
 | `loops` | `hatch` 的边界环：每环写成一条闭合边界路径（`Polyline` 边，弧段近似已丢失） |
 | `insunits` | 文档 `$INSUNITS` |
+| `layerColors` | 图层表颜色（P325）：有 `aci` 写索引色（组码 62），否则按 `rgb` 写真彩色（组码 420）；名字不在图层表里的条目被忽略，非法 `rgb` 保持默认色（不中断写出） |
 
 写出侧的限制：
 
@@ -333,3 +338,32 @@ DXF 的 GROUP 用**句柄**（组码 340）指向实体，但句柄在每次写�
 * `crates/draft-io/tests/schema_blocks.rs`：块+INSERT+属性 / 布局+视口 /
   外部参照 / 编组 / 线性+对齐 DIMENSION / 二次往返稳定 / 不支持类型显式报错。
 * `scripts/wasm-smoke.mjs`：同一组用例走 wasm 产物（`pkg/`）。
+
+## P325：图层颜色
+
+DXF 的图层色有两个来源：组码 `62` 的 **ACI 索引色**（1–255）与组码 `420` 的
+**真彩色**。两者是不同语义（索引色跟随 CAD 的配色表，真彩色是固定 RGB），
+不能互相替代，所以契约同时给出：
+
+```jsonc
+{ "layerColors": [ { "name": "梁", "aci": 1, "rgb": "#ff0000" } ] }
+```
+
+* `aci`：文件里就是索引色时**原样保留**，写回仍是组码 `62` —— 用户在 CAD 里
+  选的"红色（1 号）"不会被换成"看起来一样的真彩色"；
+* `rgb`：可显示的 `#rrggbb`。索引色经 ACAD 标准 256 色表换算，真彩色原样给出。
+  UI 因此不必自己维护色表，也不可能与这里的换算不一致；
+* 真彩色图层只有 `rgb`（没有 `aci`）；`ByLayer` / `ByBlock` / `None` 不输出；
+* 旧文件不受影响：没有 `62`/`420` 的图层不产生条目，旧调用方忽略新字段即可。
+
+写出（`write_dxf_json`）：
+
+* 有合法 `aci` → 写索引色；否则有合法 `rgb` → 写真彩色；
+* 条目的 `name` 不在图层表里 → 忽略（不新增图层，也不改别的图层）；
+* `rgb` 不是 `#rrggbb` → 忽略该条目的颜色，**图层与图元照常写出**
+  （畸形颜色不该让整张图存不下去）。
+
+测试：`crates/draft-io/tests/roundtrip.rs` 的
+`layer_colors_are_read_from_the_layer_table` / `roundtrip_preserves_layer_colors` /
+`true_color_layer_roundtrips_through_dxf` /
+`malformed_layer_color_is_ignored_without_failing_the_write`。
