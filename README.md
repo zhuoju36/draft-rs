@@ -5,7 +5,7 @@
 [![tests](https://img.shields.io/badge/tests-66%20passing-brightgreen)](#测试)
 
 **图纸内核**：DXF / DWG ↔ 扁平图元，以及图元上的**批量几何运算**，
-供 [bio](../bio) 的 `ctx.draft` / `ctx.cad` 消费。
+供 [BiO](https://github.com/zhuoju36/bio) 的 `ctx.draft` / `ctx.cad` 消费。
 
 ## 定位
 
