@@ -251,7 +251,11 @@ fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
     let channel = |range: std::ops::Range<usize>| {
         u8::from_str_radix(value.get(range).unwrap_or_default(), 16)
     };
-    Some((channel(0..2).ok()?, channel(2..4).ok()?, channel(4..6).ok()?))
+    Some((
+        channel(0..2).ok()?,
+        channel(2..4).ok()?,
+        channel(4..6).ok()?,
+    ))
 }
 
 /// 把输入的图层颜色应用到已建好的图层表。

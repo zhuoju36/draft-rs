@@ -24,8 +24,9 @@ mod write;
 
 pub use read::{
     read_drawing_json, read_drawing_stream, BlockJson, CountsJson, DrawingJson, EntityJson,
-    GroupJson, HeaderJson, HeaderLayerJson, LayerColorJson, LayoutJson, WarningJson, XrefJson,
+    GroupHandlesJson, GroupJson, HeaderJson, HeaderLayerJson, LayerColorJson, LayoutJson,
+    WarningJson, XrefJson,
 };
-pub use stream::{DrawingSink, StreamOptions, StreamSummary};
+pub use stream::{BlockCatalogEntry, BlockMode, DrawingSink, StreamOptions, StreamSummary};
 pub use wasm::*;
 pub use write::write_dxf_json;

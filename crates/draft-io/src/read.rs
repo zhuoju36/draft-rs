@@ -30,7 +30,7 @@ use acadrust::tables::{BlockRecord, Layer};
 use acadrust::types::{aci_to_rgb, Color, DxfVersion, Handle, Vector2, Vector3};
 use serde::Serialize;
 
-use crate::stream::{DrawingSink, StreamOptions, StreamSummary};
+use crate::stream::{BlockCatalogEntry, BlockMode, DrawingSink, StreamOptions, StreamSummary};
 
 /// 弧段按弦离散时每段的最大圆心角（10°）。
 const ARC_CHORD_STEP: f64 = std::f64::consts::PI / 18.0;
@@ -230,6 +230,28 @@ pub struct GroupJson<'a> {
     /// 用下标而不是 DXF 句柄：句柄在写出时会被重新分配，下标在
     /// "读入 → 写出 → 再读入"里稳定，且新建图元天然有下标。
     entities: Vec<usize>,
+}
+
+/// 命名编组（**句柄形式**，sidecar 协议用）。
+///
+/// 与 [`GroupJson`] 的区别只有成员表示：sidecar 的实体行本来就带 `handle`，
+/// 消费方（bio）自己把 handle 映射成实体下标/id；这里不做第二份下标计算，
+/// 也就不会出现"编组说第 3 个图元、实体行却是另一个"的漂移。
+///
+/// 只有能解析成 `ObjectType::Group` 的字典项才会走到这里；`unnamed` 来自
+/// GROUP 对象自身的标志（DWG 二进制里它与字典键无关，不能事后推断）。
+#[derive(Serialize)]
+pub struct GroupHandlesJson<'a> {
+    pub name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub description: &'a str,
+    #[serde(skip_serializing_if = "is_false")]
+    pub unselectable: bool,
+    /// 成员图元句柄（十进制数字）。已被本次输出过滤：截断/图层投影后不在
+    /// 输出里的成员不会出现（消费方因此不会拿到悬空句柄，但组本身仍保留）。
+    pub handles: Vec<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub unnamed: bool,
 }
 
 /// 图层颜色（P325）。
@@ -600,6 +622,23 @@ where
         })?;
     }
 
+    // `--block-names` 只在 All 模式有意义（top-level / none 本来就不输出块行）。
+    // 被忽略要说明，不能让用户以为"指定了却没生效"。
+    let block_mode = if options.no_blocks {
+        BlockMode::None
+    } else {
+        options.block_mode
+    };
+    if block_mode != BlockMode::All && options.block_names.is_some() {
+        sink.warning(WarningJson {
+            code: "block-names-ignored",
+            message: "--block-names 在 top-level / none 模式下无效：这些模式不输出块定义；"
+                .to_string()
+                + "要按名加载块请用 --blocks-mode all --block-names …",
+            detail: None,
+        })?;
+    }
+
     // 块定义 / 外部参照的图元只出现在 `blocks` / `xrefs` 里，不能混进顶层
     // `entities`（模型空间与图纸空间才是绘图层）。
     let mut block_entity_handles: HashSet<u64> = HashSet::new();
@@ -641,8 +680,8 @@ where
         }
     }
 
-    // 命名编组：只有文件里真的存在 ACAD_GROUP 字典时才收集句柄→下标，
-    // 避免给 356 万图元的普通图纸白建一张索引表（sidecar 直接 no_groups）。
+    // 命名编组：只有文件里真的存在 ACAD_GROUP 字典时才收集成员映射，
+    // 避免给 356 万图元的普通图纸白建一张索引表（没有编组的图零开销）。
     let group_entries: Vec<(&'a str, Handle)> = if options.no_groups {
         Vec::new()
     } else {
@@ -655,7 +694,12 @@ where
             _ => Vec::new(),
         }
     };
-    let need_index = !group_entries.is_empty();
+    let want_groups = !group_entries.is_empty();
+    // 下标形式的编组（wasm / read_drawing_json）需要句柄→顶层下标表。
+    let need_index = want_groups && !options.group_handles;
+    // 句柄形式的编组（sidecar）需要"本次真的输出了哪些顶层图元"的句柄集合：
+    // 截断 / 图层投影后不在输出里的成员不能出现在编组里（避免悬空句柄）。
+    let mut emitted_handles: HashSet<u64> = HashSet::new();
 
     // ── 顶层图元 ──────────────────────────────────────────
     let mut bbox = BBox2::new();
@@ -663,7 +707,7 @@ where
     let mut truncated = false;
     // 已收录实体的句柄：用于最后兜底（不属于任何块记录的孤儿图元）
     let mut seen: HashSet<u64> = HashSet::new();
-    // 编组成员是"顶层 entries 的下标"；没有编组时这张表不建。
+    // 编组成员是"顶层 entries 的下标"；只有下标模式且真的有编组时才建表。
     let mut handle_index: HashMap<u64, usize> = HashMap::new();
 
     'entities: for entity in doc.entities() {
@@ -709,6 +753,9 @@ where
             flat.handle = Some(handle);
         }
         include_bbox(&mut bbox, &flat);
+        if want_groups && options.group_handles {
+            emitted_handles.insert(handle);
+        }
         if need_index {
             handle_index.insert(handle, top_entities);
         }
@@ -758,6 +805,9 @@ where
                 flat.handle = Some(handle);
             }
             include_bbox(&mut bbox, &flat);
+            if want_groups && options.group_handles {
+                emitted_handles.insert(handle);
+            }
             if need_index {
                 handle_index.insert(handle, top_entities);
             }
@@ -768,12 +818,52 @@ where
 
     // ── 块定义 ────────────────────────────────────────────
     //
-    // `--max-entities` 的预算**同时约束块内图元**（真实图纸里 3.56M 图元有
-    // 3.54M 在块定义里，只数顶层等于没截断）。块按**整块**输出：装不下的块
-    // 整块丢弃，不产出"看起来正常但少了图元"的半块。
+    // `BlockMode::All` 的 `--max-entities` 预算**同时约束块内图元**（真实图纸
+    // 里 3.56M 图元有 3.54M 在块定义里，只数顶层等于没截断）。块按**整块**
+    // 输出：装不下的块整块丢弃，不产出"看起来正常但少了图元"的半块。
+    //
+    // 2D-B 的 `TopLevel` / `None` 不输出块内图元，预算只算顶层——这是大图
+    // 首屏能秒开的原因；块定义按需用 `--block-names` 单独拉取。
+    // 块名清单（sidecar 的 `done.blockNames`）：名字 / 图元数 / 是否被引用。
+    // `referenced` 需要扫一遍所有 INSERT（顶层 + 块内嵌套），只在需要清单时做。
+    let mut block_referenced: HashSet<String> = HashSet::new();
+    if options.collect_block_catalog {
+        for entity in doc.entities() {
+            if let EntityType::Insert(insert) = entity {
+                if !insert.block_name.is_empty() {
+                    block_referenced.insert(insert.block_name.to_lowercase());
+                }
+            }
+        }
+    }
+    let mut block_catalog: Vec<BlockCatalogEntry> = Vec::new();
+    let mut catalog_index: HashMap<String, usize> = HashMap::new();
+    let mut block_total_entities = 0usize;
+    for record in &block_defs {
+        block_total_entities += record.entity_handles.len();
+        if !options.collect_block_catalog {
+            continue;
+        }
+        let key = record.name.to_lowercase();
+        catalog_index.insert(key.clone(), block_catalog.len());
+        block_catalog.push(BlockCatalogEntry {
+            name: record.name.clone(),
+            entity_count: record.entity_handles.len(),
+            referenced: block_referenced.contains(&key),
+            emitted: false,
+        });
+    }
+
     let mut block_entity_total = 0usize;
-    if !truncated && !options.no_blocks {
+    if block_mode == BlockMode::All && !truncated {
         'blocks: for record in &block_defs {
+            // `--block-names`：只输出指定块定义（大小写不敏感）。
+            let selected = options.block_names.as_ref().map_or(true, |names| {
+                block_name_selected(names, record.name.as_str())
+            });
+            if !selected {
+                continue;
+            }
             let mut block_entities = Vec::new();
             let mut pending_skipped = 0usize;
             let mut block_too_big = false;
@@ -806,10 +896,13 @@ where
                 truncated = true;
                 break 'blocks;
             }
-            // 只有真的输出这个块，才把它计入 skipped / bbox 统计
+            // 只有真的输出这个块，才把它计入 skipped / bbox / 清单统计
             summary.skipped += pending_skipped;
             block_entity_total += block_entities.len();
             summary.blocks += 1;
+            if let Some(index) = catalog_index.get(&record.name.to_lowercase()) {
+                block_catalog[*index].emitted = true;
+            }
             sink.block(BlockJson {
                 name: record.name.as_str(),
                 base_point: [
@@ -826,16 +919,23 @@ where
             })?;
         }
     }
+    summary.block_entities_skipped = block_total_entities.saturating_sub(block_entity_total);
+    summary.block_catalog = block_catalog;
 
     // 截断警告：等块也走完再发（截断可能发生在块里，而不是顶层）。
     if truncated {
         let limit = options.max_entities.unwrap_or(0);
         let emitted = top_entities + block_entity_total;
         let remaining = total_entities.saturating_sub(emitted);
+        let budget_note = if block_mode == BlockMode::All {
+            "（顶层 + 块内图元共享预算）"
+        } else {
+            "（块内图元不参与该上限，未展开）"
+        };
         sink.warning(WarningJson {
             code: "truncated",
             message: format!(
-                "已达到 --max-entities {limit} 上限，其余图元未输出（文件共 {total_entities} 个图元）"
+                "已达到 --max-entities {limit} 上限{budget_note}，其余图元未输出（文件共 {total_entities} 个图元）"
             ),
             detail: Some(remaining as u64),
         })?;
@@ -884,10 +984,30 @@ where
     }
 
     // ── 命名编组（ACAD_GROUP 字典：键是组名，值是 GROUP 对象）────
+    //
+    // 只有能解析成 GROUP 对象的字典项才输出（坏项跳过、不伪造）。
+    // 成员分两种口径：sidecar 用句柄（消费方自己映射），wasm 用顶层下标。
     for (name, handle) in &group_entries {
         let Some(ObjectType::Group(group)) = doc.objects.get(handle) else {
             continue;
         };
+        if options.group_handles {
+            let handles: Vec<u64> = group
+                .entities
+                .iter()
+                .map(|entity| entity.value())
+                .filter(|value| emitted_handles.contains(value))
+                .collect();
+            summary.groups += 1;
+            sink.group_handles(GroupHandlesJson {
+                name,
+                description: group.description.as_str(),
+                unselectable: !group.selectable,
+                handles,
+                unnamed: group.unnamed,
+            })?;
+            continue;
+        }
         let members: Vec<usize> = group
             .entities
             .iter()
@@ -911,6 +1031,16 @@ where
     summary.block_entities = block_entity_total;
     summary.truncated = truncated;
     Ok(summary)
+}
+
+/// `--block-names` 的匹配：DXF 块名不区分大小写。
+///
+/// 调用方可以传原始大小写；集合里通常存小写。两边都按 ASCII 忽略大小写比较。
+fn block_name_selected(names: &HashSet<String>, name: &str) -> bool {
+    names.contains(name)
+        || names
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
 }
 
 /// `read_drawing_json` 的收集器：把流事件攒回原来的整份 JSON 结构。

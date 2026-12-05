@@ -29,7 +29,10 @@ fn reads_lines_and_circle() {
     let entities = value["entities"].as_array().expect("entities 应为数组");
     assert_eq!(entities.len(), 4, "两条线 + 一个圆 + 一段文字");
 
-    let kinds: Vec<&str> = entities.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = entities
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
     assert_eq!(kinds.iter().filter(|k| **k == "line").count(), 2);
     assert_eq!(kinds.iter().filter(|k| **k == "circle").count(), 1);
     assert_eq!(kinds.iter().filter(|k| **k == "text").count(), 1);

@@ -141,7 +141,9 @@ fn layer_colors_are_read_from_the_layer_table() {
     // 夹具：梁 = ACI 7（白），柱 = ACI 1（红）。索引色按 ACAD 标准色表换算。
     let json = read_drawing_json(SAMPLE.as_bytes(), "dxf").expect("读取失败");
     let parsed = parse(&json);
-    let colors = parsed["layerColors"].as_array().expect("应输出 layerColors");
+    let colors = parsed["layerColors"]
+        .as_array()
+        .expect("应输出 layerColors");
     let find = |name: &str| {
         colors
             .iter()
@@ -208,10 +210,7 @@ fn true_color_layer_roundtrips_through_dxf() {
         .find(|entry| entry["name"] == "幕墙")
         .expect("幕墙图层应有颜色");
     assert_eq!(entry["rgb"], "#12ab34", "真彩色应原样往返");
-    assert!(
-        entry.get("aci").is_none(),
-        "真彩色不应凭空多出一个索引色"
-    );
+    assert!(entry.get("aci").is_none(), "真彩色不应凭空多出一个索引色");
 }
 
 #[test]

@@ -36,9 +36,19 @@ PATH="$HOME/.cargo/bin:$PATH" cargo build --release -p draft-sidecar
 draft-sidecar <文件> [选项]
 draft-sidecar -      [选项]        # 从 stdin 读字节（桌面端一般传路径）
 
---max-entities <N>   最多输出 N 个图元（顶层 + 块定义内）；达到上限后输出 warning 并停止扫描
+--max-entities <N>   最多输出 N 个顶层图元；All 模式下预算同时约束块内图元
+                     （TopLevel / None 下块内图元不展开，预算只算顶层）
 --layers <a,b>       只输出指定图层（大小写敏感、逗号分隔；块内图元同样过滤）
---no-blocks          不输出块定义（块内图元与它们的包围盒一并省掉）
+--blocks-mode <all|top-level|none>
+                     块定义输出模式（默认 all）：
+                       all       输出块定义与块内图元（历史行为）
+                       top-level 只输出顶层图元（含 INSERT），块内图元不展开；
+                                 done.blockNames 给出块名清单，块可按需拉取
+                       none      完全不输出块定义（更激进）
+--block-names <a,b>  只输出指定块定义（大小写不敏感、逗号分隔）
+--groups             输出命名编组（2D-B 起默认开；成员是实体句柄）
+--no-groups          不输出命名编组
+--no-blocks          旧参数，等价于 --blocks-mode none
 --format <auto|dwg|dxf>  强制输入格式（默认 auto：按文件头判断）
 --stats              结束后把统计写到 stderr（JSON 一行）
 -h, --help           帮助
@@ -117,10 +127,21 @@ stdout **每行一个 JSON 对象**（NDJSON），最后一行一定是 `done`�
 块内图元**不计入** `done.entities`（那个数只数模型空间 / 图纸空间的顶层图元），
 计入 `done.blockEntities`。
 
-`--max-entities` 的预算**同时约束块内图元**：真实图纸里 3,559,845 个图元有
-3,546,357 个在 21,845 个块定义里，只数顶层等于没截断。块按**整块**输出；
-装不下的块整块丢弃（不产出"看起来正常但少了图元"的半块）。不要块内容用
-`--no-blocks`。
+`--max-entities` 的预算在 `--blocks-mode all` 下**同时约束块内图元**：真实图纸里
+3,559,845 个图元有 3,546,357 个在 21,845 个块定义里，只数顶层等于没截断。块按
+**整块**输出；装不下的块整块丢弃（不产出"看起来正常但少了图元"的半块）。
+
+2D-B 起支持块按需加载：
+
+* `--blocks-mode top-level`：**不展开块内图元**，只输出顶层图元（含 INSERT），
+  预算只算顶层。块名清单仍在 `done.blockNames` 里（名字 / 图元数 / 是否被引用），
+  客户端据此列"未加载的块"；需要某个块时再用 `--block-names <名字>` 单独拉取。
+* `--blocks-mode none`：连块定义行都不输出（`--no-blocks` 的等价写法）。
+* `--block-names a,b`：只输出指定块定义（大小写不敏感）。被过滤掉的块计入
+  `done.blockEntitiesSkipped`，清单里 `emitted=false`——**不静默丢块**。
+
+两种模式下都不输出 `block` 行；`TopLevel` / `None` 的预算**只算顶层**（块内
+图元根本没输出，不该吃掉首屏预算）。
 
 ### 外部参照行
 
@@ -140,8 +161,25 @@ stdout **每行一个 JSON 对象**（NDJSON），最后一行一定是 `done`�
  "flags":0,"plotRotation":0}
 ```
 
-`Model` 不出现。sidecar 协议 v1 **不传命名编组**（`groups`）——桌面端目前不用，
-传了还要为 356 万图元建一张句柄→下标表。
+`Model` 不出现。
+
+### 编组行（2D-B，协议加法）
+
+```json
+{"type":"group","name":"GRP_A","description":"测试编组",
+ "handles":[26,31,32],"unnamed":false}
+```
+
+* **默认输出**（`--no-groups` 可关）。只有能解析成 `GROUP` 对象的字典项才输出。
+* `handles` 是成员**实体句柄**（十进制），不是顶层下标：消费方按 `entity` 行的
+  `handle` 自行映射成实体 id；截断/图层投影后不在输出里的成员不会出现（不会
+  给出悬空句柄），组本身仍输出（可能 `handles: []`）。
+* `description` / `unselectable` / `unnamed` 都是可选字段；`unnamed` 来自 GROUP
+  对象自身的标志（DWG 二进制里它与字典键无关）。
+* 老消费方按 `type` 不认识 `group` 就忽略——这是纯新增行类型，协议版本仍是 1。
+
+性能：只有文件真的存在 `ACAD_GROUP` 字典时才建"已输出图元句柄集合"；没有
+编组的图纸（包括 218MB 真机文件）**不付**这笔索引开销。实测见下表。
 
 ### 警告行（不是错误）
 
@@ -161,7 +199,13 @@ stdout **每行一个 JSON 对象**（NDJSON），最后一行一定是 `done`�
 
 * `entities`：本次实际输出的**顶层**图元数（不变量：`entities + blockEntities <= N`）。
 * `blockEntities`：本次实际输出的块内图元数。
-* `emittedEntities`：两者之和（`--max-entities` 比较的就是它）。
+* `blockEntitiesSkipped`：本次**没有**输出的块内图元数（`top-level` / `none` /
+  `--block-names` 过滤 / 截断）。`blockEntities + blockEntitiesSkipped` 恒等于
+  文件里所有块定义的图元数之和（含被 `--layers` 投影掉的部分）。
+* `blockNames`：块名清单，每条 `{name, entityCount, referenced, emitted}`。
+  `top-level` / `none` 不输出块定义，但清单照常给（客户端据此按需加载）。
+* `emittedEntities`：`entities + blockEntities`（`--max-entities` 比较的就是它）。
+* `groups`：本次输出的命名编组数。
 * `totalEntities`：文件里的图元总数（不含 BLOCK/ENDBLK 结构标记）。
 * `elapsedMs`：从进程启动到写 `done` 前的墙钟（含读文件 / 解析 / 写出）。
 * `parseMs`：纯解析耗时（不含压平与写出）。
@@ -173,9 +217,9 @@ stdout **每行一个 JSON 对象**（NDJSON），最后一行一定是 `done`�
 ```json
 {"type":"stats","readMs":812,"parseMs":19850,"totalMs":26234,
  "outputBytes":48000000,"peakRssBytes":4200000000,
- "entities":13488,"blockEntities":183724,"emittedEntities":197212,
- "totalEntities":3559845,"skipped":72,"truncated":true,
- "blocks":354,"xrefs":0,"layers":25}
+ "entities":13488,"blockEntities":183724,"blockEntitiesSkipped":3362633,
+ "emittedEntities":197212,"totalEntities":3559845,"skipped":72,"truncated":true,
+ "blocks":354,"xrefs":0,"layers":25,"groups":0}
 ```
 
 stderr **只放诊断**；后端在进程成功退出时忽略它（失败时把它带进错误信息）。
@@ -216,6 +260,29 @@ stderr **只放诊断**；后端在进程成功退出时忽略它（失败时把
 4. **按图层投影很划算**：`OtherObjectType` 一层就占 2,831,691 个图元（79.5%），
    `Part` 636,063。只取 `Part,0` 后是 659,296 个图元 / 153.7 MiB。
 
+### 2D-B：块按需加载 / 编组（同一张 218MB 真机文件）
+
+| 运行 | 墙钟 | parseMs | 输出字节 | 顶层 / 块内 / 合计 | 块 | 说明 |
+|---|---|---|---|---|---|---|
+| `--blocks-mode top-level --max-entities 200000` | **22.03s** | 17,509 | **4,092,155 B（3.9 MiB）** | 13,488 / 0 / **13,488** | 0 | 不截断；`blockEntitiesSkipped=3,546,357` |
+| `--max-entities 200000`（默认 all） | 24.50s | 19,157 | **48,074,344 B（45.9 MiB）** | 13,488 / 183,724 / 197,212（`truncated`） | 354 | 对照基线 |
+| `--blocks-mode all --block-names '*A12769,A$C451160F2,*A1' --stats` | 22.85s | 18,526 | **5,440,573 B（5.2 MiB）** | 13,488 / **5,727** / 19,215 | 3 | 按需拉 3 个块 |
+| 合成 DXF（2 组 / 1 块）`--groups` | 0.002s | 2 | 2,099 | 5 / 3 / 8 | 1 | `done.groups=2`，group 行成员是句柄 |
+
+* **top-level 的输出只有 all 的 1/11.7**（4.09 MB vs 48.07 MB），且**不截断**：
+  13,488 个顶层图元全部加载，3,546,357 个块内图元不展开。
+* `done.blockNames` 有 **21,845** 条（名字 / 图元数 / 是否被引用 / 是否已输出），
+  顶层 INSERT 引用 **9,363** 个不同的块名——这就是客户端"未加载的块"数，
+  远小于 3,559,845。
+* **块加载仍需整份解析**：acadrust 先把 DWG 读进内存，`--block-names` 省的
+  是压平/序列化，不是解析时间。因此单次块加载约 22–23s（parse 18–19s）；
+  它的收益是输出只 5.2 MiB、Node 不用组装整图。后续要更快只能把解析结果
+  缓存/常驻（本次不做）。
+* **编组字典开销**：该文件没有 ACAD_GROUP 字典，`--groups` 与 `--no-groups`
+  的输出字节完全相同（4,092,155 B），耗时差在解析噪声内（21.8s vs 23.4s，
+  解析本身 17.5s vs 19.2s）。实现上只有字典非空时才建"已输出图元句柄集合"，
+  没有编组的图**零额外内存**。
+
 ### bio 后端组装（`packages/bio-draft` 的 native sidecar 后端）
 
 | 场景 | 总耗时 | Node 峰值 RSS | 组装结果 |
@@ -227,6 +294,20 @@ stderr **只放诊断**；后端在进程成功退出时忽略它（失败时把
 结论：3.56M 图元**可以**被 Node 完整组装（默认 heap 就够），但桌面端打开
 一张图要 2.7 GiB 常驻内存；交互式入口应先用 `--layers` / `--max-entities`
 收窄，或在下一阶段做分块/窗口化。
+
+### 2D-B 的 HTTP / 客户端实测（同一张文件）
+
+| 链路 | 墙钟 | 输出/响应 | 结果 |
+|---|---|---|---|
+| `POST /api/draft/open`（默认 top-level） | 22.9s | JSON 3.8 MB；Node RSS 203 MiB | 13,488 顶层；`blockEntitiesSkipped=3,546,357`；`blockCatalog=21,845`；不截断 |
+| `POST /api/draft/open`（`blocksMode:"all"`，20 万） | 29.6s | JSON 47.4 MB | 197,212 图元（含 183,724 块内）/ 354 块；`truncated` |
+| `POST /api/draft/blocks` 拉 3 个块 | 22.8s | JSON 3.0 MB（5,727 个块内图元） | `missing=[]`；插入 preview 2,841 / 2,812 / 2,841 段 |
+| 浏览器里打开 top-level（含 JSON 解析/组装） | 27.3s | — | 缺块 **9,363** 个；状态栏「块 9,363 未加载」 |
+| 浏览器里加载 3 个块 | 26.9s | — | 缺块 9,363 → 9,361（其中一个块内部又嵌套引用 1 个未加载块）；撤销后回到 9,363 |
+
+要点：HTTP 层的时间大头仍是 sidecar 解析（17–19s）；top-level 省的是**组装与传输**
+（3.8 MB vs 47.4 MB）和首屏内存。`done.blockNames` 让首屏多 ~1.5 MB 元数据
+（21,845 条），换来"未加载的块"可列/可点/可按需取。
 
 ### 建议的桌面端策略
 

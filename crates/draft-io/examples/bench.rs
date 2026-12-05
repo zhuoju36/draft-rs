@@ -12,9 +12,7 @@ use std::time::Instant;
 
 fn line_entity(index: usize) -> String {
     let y = index as f64 * 100.0;
-    format!(
-        "0\nLINE\n8\n梁\n10\n0.0\n20\n{y}\n30\n0.0\n11\n10000.0\n21\n{y}\n31\n0.0\n"
-    )
+    format!("0\nLINE\n8\n梁\n10\n0.0\n20\n{y}\n30\n0.0\n11\n10000.0\n21\n{y}\n31\n0.0\n")
 }
 
 fn synthetic_dxf(count: usize) -> String {

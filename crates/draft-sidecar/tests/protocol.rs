@@ -411,3 +411,341 @@ fn unknown_format_exits_non_zero() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--format"));
 }
+
+// ───────────────────────── 2D-B：编组 / 块模式 ─────────────────────────
+
+/// 用 draft-io 的写入口造一份带命名编组的 DXF（编组成员是顶层图元下标）。
+fn sample_with_groups() -> Vec<u8> {
+    let payload = json!({
+        "layers": ["0", "梁"],
+        "entities": [
+            { "kind": "line", "layer": "梁", "points": [0.0, 0.0, 100.0, 0.0] },
+            { "kind": "circle", "layer": "0", "points": [50.0, 50.0, 10.0] },
+            { "kind": "text", "layer": "梁", "points": [10.0, 10.0], "text": "G" }
+        ],
+        "groups": [
+            { "name": "GRP_A", "description": "测试编组", "entities": [0, 2] }
+        ]
+    });
+    write_dxf_json(&payload.to_string()).expect("造带编组的 DXF 失败")
+}
+
+/// 两个块定义 + 两个顶层 INSERT：用于 `--block-names` 过滤。
+fn sample_with_two_blocks() -> Vec<u8> {
+    let payload = json!({
+        "layers": ["0", "梁"],
+        "entities": [
+            { "kind": "insert", "layer": "0", "blockName": "GIRDER",
+              "points": [0.0, 0.0], "points3d": [0.0, 0.0, 0.0] },
+            { "kind": "insert", "layer": "0", "blockName": "PLATE",
+              "points": [100.0, 0.0], "points3d": [100.0, 0.0, 0.0] },
+            { "kind": "line", "layer": "梁", "points": [0.0, 0.0, 200.0, 0.0] }
+        ],
+        "blocks": [
+            { "name": "GIRDER", "basePoint": [0.0, 0.0, 0.0], "entities": [
+                { "kind": "line", "layer": "梁", "points": [0.0, 0.0, 100.0, 0.0] },
+                { "kind": "circle", "layer": "0", "points": [50.0, 20.0, 10.0] }
+            ] },
+            { "name": "PLATE", "basePoint": [0.0, 0.0, 0.0], "entities": [
+                { "kind": "line", "layer": "梁", "points": [0.0, 0.0, 10.0, 10.0] }
+            ] }
+        ]
+    });
+    write_dxf_json(&payload.to_string()).expect("造双块 DXF 失败")
+}
+
+/// 顶层实体行的句柄（按输出顺序）。
+fn entity_handles(lines: &[Value]) -> Vec<u64> {
+    lines
+        .iter()
+        .filter(|line| kind_of(line) == "entity")
+        .map(|line| line["handle"].as_u64().expect("实体行应带数字 handle"))
+        .collect()
+}
+
+#[test]
+fn groups_are_streamed_with_entity_handles_by_default() {
+    let path = write_temp(&sample_with_groups(), "dxf");
+    let lines = stdout_lines(&run(&[path.to_str().unwrap()]));
+
+    let handles = entity_handles(&lines);
+    assert_eq!(handles.len(), 3, "顶层应有 3 个图元");
+
+    let group = lines
+        .iter()
+        .find(|line| kind_of(line) == "group")
+        .expect("2D-B 起 sidecar 默认输出 group 行");
+    assert_eq!(group["name"], "GRP_A");
+    assert_eq!(group["description"], "测试编组");
+    // 成员是句柄，不是下标；顺序与文件一致（第 0、2 个顶层图元）。
+    assert_eq!(
+        group["handles"],
+        json!([handles[0], handles[2]]),
+        "编组成员应是实体句柄"
+    );
+    assert_eq!(group["entities"], Value::Null, "句柄形式不应出现下标字段");
+
+    let done = lines.last().unwrap();
+    assert_eq!(done["groups"], 1, "done.groups 应计入编组");
+
+    // --no-groups：旧口径仍可用（协议加法式，默认开可关）。
+    let without = stdout_lines(&run(&[path.to_str().unwrap(), "--no-groups"]));
+    assert!(without.iter().all(|line| kind_of(line) != "group"));
+    assert_eq!(without.last().unwrap()["groups"], 0);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn group_handles_are_filtered_by_truncation() {
+    let path = write_temp(&sample_with_groups(), "dxf");
+    // 只输出 1 个顶层图元：GRP_A 的第 0 个成员还在，第 2 个不在。
+    let lines = stdout_lines(&run(&[path.to_str().unwrap(), "--max-entities", "1"]));
+    std::fs::remove_file(&path).ok();
+    let handles = entity_handles(&lines);
+    assert_eq!(handles.len(), 1);
+    let group = lines
+        .iter()
+        .find(|line| kind_of(line) == "group")
+        .expect("编组本身仍应输出");
+    assert_eq!(group["handles"], json!([handles[0]]));
+}
+
+#[test]
+fn top_level_mode_skips_block_entities_and_reports_catalog() {
+    let path = write_temp(&sample_with_blocks(), "dxf");
+    let lines = stdout_lines(&run(&[
+        path.to_str().unwrap(),
+        "--blocks-mode",
+        "top-level",
+    ]));
+    let document = parse_fixture_from_path(&path);
+    std::fs::remove_file(&path).ok();
+
+    // 不输出块定义，但块名清单照常报告（客户端据此列"未加载的块"）。
+    assert!(
+        lines.iter().all(|line| kind_of(line) != "block"),
+        "top-level 不应输出块行"
+    );
+    let done = lines.last().unwrap();
+    assert_eq!(done["entities"], 2, "顶层 INSERT + line");
+    assert_eq!(done["blockEntities"], 0);
+    assert_eq!(
+        done["blockEntitiesSkipped"], 2,
+        "GIRDER 的 2 个块内图元未展开"
+    );
+    assert_eq!(done["emittedEntities"], 2);
+    assert_eq!(done["blocks"], 0);
+    assert_eq!(done["truncated"], false);
+    let catalog = done["blockNames"]
+        .as_array()
+        .expect("done.blockNames 应是数组");
+    let girder = catalog
+        .iter()
+        .find(|entry| entry["name"] == "GIRDER")
+        .expect("清单应含 GIRDER");
+    assert_eq!(girder["entityCount"], 2);
+    assert_eq!(girder["referenced"], true);
+    assert_eq!(girder["emitted"], false);
+    // 与 draft-io 的顶层图元口径一致。
+    assert_eq!(
+        done["entities"].as_u64().unwrap() as usize,
+        document["entities"].as_array().unwrap().len()
+    );
+}
+
+#[test]
+fn none_mode_omits_blocks_but_keeps_catalog() {
+    let path = write_temp(&sample_with_blocks(), "dxf");
+    let lines = stdout_lines(&run(&[path.to_str().unwrap(), "--blocks-mode", "none"]));
+    std::fs::remove_file(&path).ok();
+
+    assert!(lines.iter().all(|line| kind_of(line) != "block"));
+    let done = lines.last().unwrap();
+    assert_eq!(done["blocks"], 0);
+    assert_eq!(done["blockEntities"], 0);
+    assert_eq!(done["blockEntitiesSkipped"], 2);
+    let catalog = done["blockNames"].as_array().unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["emitted"], false);
+    assert_eq!(catalog[0]["referenced"], true);
+}
+
+#[test]
+fn block_names_filters_definitions_case_insensitively() {
+    let path = write_temp(&sample_with_two_blocks(), "dxf");
+    let lines = stdout_lines(&run(&[path.to_str().unwrap(), "--block-names", "plate"]));
+    std::fs::remove_file(&path).ok();
+
+    let blocks: Vec<&Value> = lines
+        .iter()
+        .filter(|line| kind_of(line) == "block")
+        .collect();
+    assert_eq!(blocks.len(), 1, "只应输出 PLATE（大小写不敏感）");
+    assert_eq!(blocks[0]["name"], "PLATE");
+    let done = lines.last().unwrap();
+    assert_eq!(done["blocks"], 1);
+    assert_eq!(done["blockEntities"], 1);
+    assert_eq!(done["blockEntitiesSkipped"], 2, "GIRDER 的图元未输出");
+    let catalog = done["blockNames"].as_array().unwrap();
+    assert_eq!(catalog.len(), 2, "清单仍列出全部块定义");
+    assert_eq!(
+        catalog
+            .iter()
+            .find(|entry| entry["name"] == "PLATE")
+            .unwrap()["emitted"],
+        true
+    );
+    assert_eq!(
+        catalog
+            .iter()
+            .find(|entry| entry["name"] == "GIRDER")
+            .unwrap()["emitted"],
+        false
+    );
+
+    // 一个都不匹配：不静默失败——清单里明确 emitted=false，跳过计数如实报告。
+    let path = write_temp(&sample_with_two_blocks(), "dxf");
+    let none = stdout_lines(&run(&[path.to_str().unwrap(), "--block-names", "NOPE"]));
+    std::fs::remove_file(&path).ok();
+    let done = none.last().unwrap();
+    assert_eq!(done["blocks"], 0);
+    assert_eq!(done["blockEntitiesSkipped"], 3);
+    assert!(none.iter().all(|line| kind_of(line) != "block"));
+}
+
+#[test]
+fn top_level_mode_budget_only_counts_top_entities() {
+    let path = write_temp(&sample_with_blocks(), "dxf");
+    // 顶层 2 个图元；All 模式下 2 个块内图元也吃预算（上限 2 → 截断），
+    // top-level 模式下块内图元不展开，因此上限 2 刚好装下、不算截断。
+    let lines = stdout_lines(&run(&[
+        path.to_str().unwrap(),
+        "--max-entities",
+        "2",
+        "--blocks-mode",
+        "top-level",
+    ]));
+    std::fs::remove_file(&path).ok();
+    let done = lines.last().unwrap();
+    assert_eq!(done["entities"], 2);
+    assert_eq!(done["blockEntities"], 0);
+    assert_eq!(done["truncated"], false);
+    assert!(lines.iter().all(|line| kind_of(line) != "warning"));
+
+    let path = write_temp(&sample_with_blocks(), "dxf");
+    let all = stdout_lines(&run(&[path.to_str().unwrap(), "--max-entities", "2"]));
+    std::fs::remove_file(&path).ok();
+    let done = all.last().unwrap();
+    assert_eq!(done["truncated"], true, "All 模式整块装不下应截断");
+    assert_eq!(done["blocks"], 0);
+}
+
+#[test]
+fn stats_reports_groups_and_skipped_block_entities() {
+    let path = write_temp(&sample_with_groups(), "dxf");
+    let output = run(&[path.to_str().unwrap(), "--stats"]);
+    let lines = stdout_lines(&output);
+    std::fs::remove_file(&path).ok();
+    assert_eq!(lines.last().unwrap()["groups"], 1);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stats: Value = serde_json::from_str(stderr.trim()).expect("stderr 最后一行应是 stats JSON");
+    assert_eq!(stats["groups"], 1);
+    assert_eq!(stats["blockEntitiesSkipped"], 0);
+
+    let path = write_temp(&sample_with_blocks(), "dxf");
+    let output = run(&[
+        path.to_str().unwrap(),
+        "--blocks-mode",
+        "top-level",
+        "--stats",
+    ]);
+    std::fs::remove_file(&path).ok();
+    let stats: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim()).unwrap();
+    assert_eq!(stats["blockEntitiesSkipped"], 2);
+}
+
+#[test]
+fn all_mode_reports_block_catalog_with_emitted_true() {
+    let path = write_temp(&sample_with_blocks(), "dxf");
+    let lines = stdout_lines(&run(&[path.to_str().unwrap()]));
+    std::fs::remove_file(&path).ok();
+    let done = lines.last().unwrap();
+    assert_eq!(done["blockEntitiesSkipped"], 0);
+    let catalog = done["blockNames"].as_array().unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["name"], "GIRDER");
+    assert_eq!(catalog[0]["entityCount"], 2);
+    assert_eq!(catalog[0]["referenced"], true);
+    assert_eq!(catalog[0]["emitted"], true);
+}
+
+#[test]
+fn block_names_requires_a_name() {
+    let output = run(&[fixture().to_str().unwrap(), "--block-names", " , "]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--block-names"));
+}
+
+#[test]
+fn invalid_blocks_mode_is_rejected() {
+    let output = run(&[fixture().to_str().unwrap(), "--blocks-mode", "some"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--blocks-mode"));
+}
+
+#[test]
+fn top_level_bbox_excludes_block_entities() {
+    // 块内图元在 x=5000，顶层只有 x∈[0,10]：top-level 的包围盒不能把它算进来。
+    let payload = json!({
+        "layers": ["0"],
+        "entities": [
+            { "kind": "line", "layer": "0", "points": [0.0, 0.0, 10.0, 0.0] }
+        ],
+        "blocks": [
+            { "name": "FAR", "basePoint": [0.0, 0.0, 0.0], "entities": [
+                { "kind": "line", "layer": "0", "points": [5000.0, 5000.0, 5100.0, 5000.0] }
+            ] }
+        ]
+    });
+    let path = write_temp(&write_dxf_json(&payload.to_string()).unwrap(), "dxf");
+    let top = stdout_lines(&run(&[
+        path.to_str().unwrap(),
+        "--blocks-mode",
+        "top-level",
+    ]));
+    let all = stdout_lines(&run(&[path.to_str().unwrap()]));
+    std::fs::remove_file(&path).ok();
+
+    let top_bbox = top.last().unwrap()["bbox"].as_array().unwrap();
+    assert_eq!(
+        top_bbox[2].as_f64().unwrap(),
+        10.0,
+        "top-level 只覆盖顶层图元"
+    );
+    let all_bbox = all.last().unwrap()["bbox"].as_array().unwrap();
+    assert_eq!(all_bbox[2].as_f64().unwrap(), 5100.0, "All 模式含块内图元");
+}
+
+#[test]
+fn block_names_outside_all_mode_is_reported_not_silently_ignored() {
+    let path = write_temp(&sample_with_two_blocks(), "dxf");
+    let lines = stdout_lines(&run(&[
+        path.to_str().unwrap(),
+        "--blocks-mode",
+        "top-level",
+        "--block-names",
+        "PLATE",
+    ]));
+    std::fs::remove_file(&path).ok();
+    assert!(lines.iter().all(|line| kind_of(line) != "block"));
+    let warning = lines
+        .iter()
+        .find(|line| kind_of(line) == "warning" && line["code"] == "block-names-ignored")
+        .expect("忽略 --block-names 必须给 warning");
+    assert!(warning["message"]
+        .as_str()
+        .unwrap()
+        .contains("--blocks-mode all"));
+}
