@@ -10,19 +10,26 @@
 ## 定位
 
 bio 把 CAD 编辑定为 **L2 基础专业**（见 `bio/docs/adr/0011-cad-editing-as-base-profession.md`）。
-本仓库提供其中两个**纯计算**的部分：
+本仓库提供其中**读图纸**所需的三个部分：
 
 ```
 DXF / DWG ──draft-io──▶ 扁平图元 JSON ──▶ bio 的 ctx.draft
 扁平图元  ──draft-geom──▶ 交点 / 切分结果 ──▶ bio 的 ctx.cad
 ```
 
-两个 crate 刻意分开：
+大图纸（>100MB / 数百万图元）在**桌面端**走原生进程，不经过 wasm：
 
-| crate | 职责 | 依赖 | wasm 编译 | wasm 体积 |
+```
+DXF / DWG ──draft-sidecar（原生，acadrust 0.6.9）──▶ NDJSON 流 ──▶ bio
+```
+
+三个 crate 刻意分开：
+
+| crate | 职责 | 依赖 | wasm 编译 | 产物 |
 |---|---|---|---|---|
-| `draft-io` | 格式解析与写出 | acadrust | 约 15 分钟 | 3.1 MB |
-| `draft-geom` | 批量求交、切分、修剪、延伸 | 只有 serde | **约 6 秒** | **210 KB** |
+| `draft-io` | 格式解析与写出 | acadrust | 约 15 分钟 | 3.1 MB wasm |
+| `draft-geom` | 批量求交、切分、修剪、延伸 | 只有 serde | **约 6 秒** | **210 KB wasm** |
+| `draft-sidecar` | 原生 DWG/DXF 解析，流式 NDJSON | acadrust + draft-io | — | 5.3 MB 可执行文件 |
 
 > 合成一个 crate 会让"改一行求交"也付一次十几分钟的编译代价。
 
@@ -43,6 +50,10 @@ DXF / DWG ──draft-io──▶ 扁平图元 JSON ──▶ bio 的 ctx.draft
 ```bash
 cargo test                      # 原生测试，几秒钟
 cargo build --release           # 原生库
+
+# 原生 sidecar（DWG/DXF 流式 NDJSON；产物 target/release/draft-sidecar）
+PATH="$HOME/.cargo/bin:$PATH" cargo build --release -p draft-sidecar
+# 或：scripts/build-sidecar.sh
 
 # WASM（Node 目标）：格式解析
 cargo build -p draft-io --target wasm32-unknown-unknown --release

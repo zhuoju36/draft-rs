@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::io::Cursor;
+use std::time::Instant;
 
 use acadrust::document::CadDocument;
 use acadrust::entities::{
@@ -26,15 +27,17 @@ use acadrust::io::dwg::DwgReader;
 use acadrust::io::dxf::DxfReader;
 use acadrust::objects::ObjectType;
 use acadrust::tables::{BlockRecord, Layer};
-use acadrust::types::{aci_to_rgb, Color, Handle, Vector2, Vector3};
+use acadrust::types::{aci_to_rgb, Color, DxfVersion, Handle, Vector2, Vector3};
 use serde::Serialize;
+
+use crate::stream::{DrawingSink, StreamOptions, StreamSummary};
 
 /// 弧段按弦离散时每段的最大圆心角（10°）。
 const ARC_CHORD_STEP: f64 = std::f64::consts::PI / 18.0;
 
 /// INSERT 的块属性（ATTRIB）。
 #[derive(Serialize)]
-struct AttributeJson<'a> {
+pub struct AttributeJson<'a> {
     /// 属性标签（ATTDEF 的 tag）
     tag: &'a str,
     /// 属性值
@@ -46,7 +49,14 @@ struct AttributeJson<'a> {
 /// `kind` / `raw_type` 是静态字符串；`layer` / `text` **借用**自解析结果——
 /// 为每个图元克隆一次字符串是纯浪费（10,000 图元就是 2 万次分配）。
 #[derive(Serialize, Default)]
-struct EntityJson<'a> {
+pub struct EntityJson<'a> {
+    /// 图元句柄（仅流式 sidecar 协议输出；draft-io 的整份 JSON 不带）。
+    ///
+    /// 用数字而不是十六进制字符串：每个图元都格式化一次句柄，在 356 万
+    /// 图元的图纸上是几百万次小分配。DWG 句柄在实践中 < 2^32，JS 的
+    /// number 足够精确（> 2^53 的超大句柄不在支持范围内）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) handle: Option<u64>,
     /// 类型标记，如 `line` / `circle` / `arc` / `polyline` / `point` / `text` /
     /// `polyline3d` / `face3d` / `hatch` / `insert` / `dimension` / `viewport` / `other`
     kind: &'static str,
@@ -154,7 +164,7 @@ fn is_false(value: &bool) -> bool {
 
 /// 块定义（BLOCKS 段里一个 BLOCK…ENDBLK）。
 #[derive(Serialize)]
-struct BlockJson<'a> {
+pub struct BlockJson<'a> {
     name: &'a str,
     /// 插入基点 `[x, y, z]`
     #[serde(rename = "basePoint")]
@@ -170,7 +180,7 @@ struct BlockJson<'a> {
 
 /// 布局（LAYOUT 表项）。`Model` 是模型布局，不在此列表里。
 #[derive(Serialize)]
-struct LayoutJson<'a> {
+pub struct LayoutJson<'a> {
     name: &'a str,
     #[serde(rename = "tabOrder")]
     tab_order: i16,
@@ -187,7 +197,7 @@ struct LayoutJson<'a> {
 
 /// 外部参照（带 xref 标志的块记录 + 指向它的 INSERT 变换）。
 #[derive(Serialize)]
-struct XrefJson<'a> {
+pub struct XrefJson<'a> {
     /// 块记录名（也是参照名）
     name: &'a str,
     /// 参照文件路径（DXF 组码 1）
@@ -209,7 +219,7 @@ struct XrefJson<'a> {
 
 /// 命名编组（ACAD_GROUP 字典里的 GROUP 对象）。
 #[derive(Serialize)]
-struct GroupJson<'a> {
+pub struct GroupJson<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     description: &'a str,
@@ -235,7 +245,7 @@ struct GroupJson<'a> {
 /// 只有真彩色时没有 `aci`；`ByLayer` / `ByBlock` / `None`（畸形文件里偶见）
 /// 不输出——它们不是"某个颜色"。
 #[derive(Serialize)]
-struct LayerColorJson<'a> {
+pub struct LayerColorJson<'a> {
     /// 图层名
     name: &'a str,
     /// ACAD 索引色（1–255）；真彩色时不写
@@ -274,7 +284,7 @@ fn layer_color_entry(layer: &Layer) -> Option<LayerColorJson<'_>> {
 
 /// 图纸的扁平表示。
 #[derive(Serialize)]
-struct DrawingJson<'a> {
+pub struct DrawingJson<'a> {
     /// 实际解析出的格式：`dxf` 或 `dwg`
     format: &'static str,
     /// 图层名（按文件顺序，借用自解析结果）
@@ -302,6 +312,66 @@ struct DrawingJson<'a> {
     /// 命名编组。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     groups: Vec<GroupJson<'a>>,
+}
+
+/// 流式头部的计数（**文件事实**，不是本次输出条数）。
+///
+/// `max_entities` / `--layers` 只影响输出，不影响这里的文件总量；
+/// 实际输出条数在 `done` 行与 [`StreamSummary`] 里。
+#[derive(Serialize, Default, Clone, Copy)]
+pub struct CountsJson {
+    /// 文件里的图元总数（不含 BLOCK/ENDBLK 结构标记）
+    pub entities: usize,
+    /// 块定义数量（不含模型/图纸空间与 xref 块）
+    pub blocks: usize,
+    /// 外部参照数量
+    pub xrefs: usize,
+}
+
+/// 流式头部的一个图层。
+///
+/// `color` 是可显示色（`#rrggbb`，索引色已按 ACAD 标准色表换算）；
+/// `aci` 是原始索引色（1–255）。两者都可能缺省：`ByLayer` / `ByBlock` /
+/// `None` 不是"某个颜色"。
+#[derive(Serialize)]
+pub struct HeaderLayerJson<'a> {
+    pub name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aci: Option<u8>,
+    /// 图层是否可见（既没关也没冻结）
+    pub visible: bool,
+    /// 图层是否锁定
+    pub locked: bool,
+}
+
+/// 流式头部：sidecar 协议的第一行。
+#[derive(Serialize)]
+pub struct HeaderJson<'a> {
+    /// 实际解析出的格式：`dwg` / `dxf`
+    pub format: &'static str,
+    /// 文件版本串（`AC1032` 等）；未知时省略
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<&'static str>,
+    /// `$INSUNITS`（0 = 无单位，不输出）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units: Option<i16>,
+    /// 图层（按文件顺序；`--layers` 时只含被选中的图层）
+    pub layers: Vec<HeaderLayerJson<'a>>,
+    pub counts: CountsJson,
+}
+
+/// 流式 warning 行（截断、未知图层名等）。
+#[derive(Serialize)]
+pub struct WarningJson {
+    /// 机器可读的类别（`truncated` / `unknown-layer`）
+    pub code: &'static str,
+    /// 可读说明（中文，直接给用户看）
+    pub message: String,
+    /// 可选的结构化补充值（如被跳过的条数）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<u64>,
 }
 
 /// 判断是 DWG 还是 DXF。
@@ -360,8 +430,16 @@ fn collect_layouts(doc: &CadDocument) -> Vec<LayoutInfo<'_>> {
 }
 
 /// 核心实现（不依赖 wasm 运行时，因此可在原生环境直接测试）。
-pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
-    // 解析出的格式只可能是 dxf / dwg，所以是静态字符串（省一次分配）
+/// 廉价嗅探：DXF 文本 / 二进制 DXF 的前 64KB 里一定有 `SECTION`。
+///
+/// 只用于把"误传了别的文件"变成一句人话错误；真正的格式校验仍由 acadrust 做。
+fn looks_like_dxf(bytes: &[u8]) -> bool {
+    let probe = &bytes[..bytes.len().min(64 * 1024)];
+    probe.windows(7).any(|window| window == b"SECTION")
+}
+
+/// 解析文件 → 文档。错误信息是给用户看的中文（sidecar 直接转 stderr）。
+fn parse_document(bytes: &[u8], format: &str) -> Result<(CadDocument, &'static str), String> {
     let resolved: &'static str = match format {
         "auto" | "" => detect_format(bytes),
         "dxf" => "dxf",
@@ -371,9 +449,18 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
         }
     };
 
+    // 非 CAD 文件不该报一句难懂的 DXF 解析器内部错误：先做一次廉价嗅探。
+    if resolved == "dxf" && !looks_like_dxf(bytes) {
+        return Err(
+            "不是可识别的 CAD 文件：既没有 DWG 版本头（AC10xx），也不像 DXF 文本（找不到 SECTION）"
+                .to_string(),
+        );
+    }
+
     let doc = match resolved {
         "dwg" => {
-            let mut reader = DwgReader::from_stream(Cursor::new(bytes.to_vec()));
+            // DwgReader 的流没有 'static 约束，直接借用字节，省一次 200MB 级拷贝。
+            let mut reader = DwgReader::from_stream(Cursor::new(bytes));
             reader.read().map_err(|e| format!("DWG 解析失败: {e:?}"))?
         }
         "dxf" => {
@@ -385,27 +472,133 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
         // resolved 只可能是上面两种（非法值已在前面返回）
         _ => unreachable!("resolved 只可能是 dxf / dwg"),
     };
+    Ok((doc, resolved))
+}
 
-    let layers: Vec<&str> = doc.layers.iter().map(|layer| layer.name.as_str()).collect();
-    // P325：图层颜色与图层名用同一次遍历；借用 `doc.layers`，不复制图层名。
-    let layer_colors: Vec<LayerColorJson<'_>> =
-        doc.layers.iter().filter_map(layer_color_entry).collect();
-    let insunits = (doc.header.insertion_units != 0).then_some(doc.header.insertion_units);
-    let layouts = collect_layouts(&doc);
+/// 核心实现：解析 + 压平 + 组装整份扁平 JSON。
+///
+/// 内部走 [`read_drawing_stream`] 同一条遍历（收集器实现 sink），
+/// 保证 wasm 后端与原生 sidecar 的图元口径只有一份实现。
+pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
+    let (doc, resolved) = parse_document(bytes, format)?;
+    let mut builder = DrawingBuilder::new(resolved);
+    let summary = walk(&doc, resolved, &StreamOptions::default(), &mut builder)?;
+    let payload = builder.finish(summary);
+    serde_json::to_string(&payload).map_err(|e| format!("序列化失败: {e}"))
+}
 
-    // 块记录名 ↔ 句柄；同时挑出 xref 块。
-    let mut record_names: HashMap<Handle, &str> = HashMap::new();
-    let mut xref_blocks: Vec<&BlockRecord> = Vec::new();
+/// 流式读取：解析一次，逐事件交给 `sink`（sidecar 用它逐行写 NDJSON）。
+///
+/// `sink` 必须对**任意**文档生命周期可用（`for<'x>`）——事件里借用的
+/// 图层名 / 文字内容在下一行写出后就会随解析结果一起释放。
+pub fn read_drawing_stream<S>(
+    bytes: &[u8],
+    format: &str,
+    options: &StreamOptions,
+    sink: &mut S,
+) -> Result<StreamSummary, String>
+where
+    S: for<'x> DrawingSink<'x> + ?Sized,
+{
+    let started = Instant::now();
+    let (doc, resolved) = parse_document(bytes, format)?;
+    let parse_ms = started.elapsed().as_millis();
+    let mut summary = walk(&doc, resolved, options, sink)?;
+    summary.parse_ms = parse_ms;
+    Ok(summary)
+}
+
+/// 唯一的遍历实现：把文档按固定顺序压平成事件流。
+///
+/// 顺序：header → 顶层 entity* → block* → xref* → layout* → group*。
+/// 带 `--layers` 时头部只列被选中的图层；带 `max_entities` 时在达到上限
+/// 后停止扫描并补一条 warning（块定义不受该上限约束）。
+fn walk<'a, S>(
+    doc: &'a CadDocument,
+    resolved: &'static str,
+    options: &StreamOptions,
+    sink: &mut S,
+) -> Result<StreamSummary, String>
+where
+    S: DrawingSink<'a> + ?Sized,
+{
+    let layer_filter = options.layers.as_ref();
+    let mut summary = StreamSummary {
+        format: resolved,
+        ..StreamSummary::default()
+    };
+
+    // ── 头部 ──────────────────────────────────────────────
+    let file_layers: Vec<&'a str> = doc.layers.iter().map(|layer| layer.name.as_str()).collect();
+    let mut header_layers: Vec<HeaderLayerJson<'a>> = Vec::new();
+    for layer in doc.layers.iter() {
+        if let Some(filter) = layer_filter {
+            if !filter.contains(layer.name.as_str()) {
+                continue;
+            }
+        }
+        let color = layer_color_entry(layer);
+        header_layers.push(HeaderLayerJson {
+            name: layer.name.as_str(),
+            color: color.as_ref().and_then(|entry| entry.rgb.clone()),
+            aci: color.as_ref().and_then(|entry| entry.aci),
+            // CAD 的"可见"：图层既没关（off）也没冻结（frozen）
+            visible: !(layer.flags.off || layer.flags.frozen),
+            locked: layer.flags.locked,
+        });
+    }
+    // --layers 里写错 / 文件里没有的名字不能静默：给一条 warning。
+    // 先攒着，等 header 写出去之后再发（协议要求第一行必须是 header）。
+    let mut unknown_layers: Vec<&str> = layer_filter
+        .map(|filter| {
+            filter
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !file_layers.iter().any(|candidate| *candidate == *name))
+                .collect()
+        })
+        .unwrap_or_default();
+    unknown_layers.sort_unstable();
+
+    let layouts = collect_layouts(doc);
+    let mut block_defs: Vec<&'a BlockRecord> = Vec::new();
+    let mut xref_blocks: Vec<&'a BlockRecord> = Vec::new();
     for record in doc.block_records.iter() {
-        record_names.insert(record.handle, record.name.as_str());
         if record.flags.is_xref || record.flags.is_xref_overlay {
             xref_blocks.push(record);
+        } else if !record.is_model_space() && !record.is_paper_space() {
+            block_defs.push(record);
         }
     }
     let xref_names: HashSet<&str> = xref_blocks
         .iter()
         .map(|record| record.name.as_str())
         .collect();
+
+    let total_entities = doc.entities().count();
+    summary.total_entities = total_entities;
+    summary.layers = header_layers.len();
+    sink.header(HeaderJson {
+        format: resolved,
+        // 版本串由 acadrust 解析（AC1032 等）；Unknown 时不写字段
+        version: (doc.version != DxfVersion::Unknown).then(|| doc.version.as_str()),
+        units: (doc.header.insertion_units != 0).then_some(doc.header.insertion_units),
+        layers: header_layers,
+        counts: CountsJson {
+            entities: total_entities,
+            blocks: block_defs.len(),
+            xrefs: xref_blocks.len(),
+        },
+    })?;
+
+    // header 之后再发图层名警告（协议：第一行必须是 header）。
+    for name in unknown_layers {
+        sink.warning(WarningJson {
+            code: "unknown-layer",
+            message: format!("图层 {name:?} 不存在（--layers 拼错或文件里没有该图层）"),
+            detail: None,
+        })?;
+    }
 
     // 块定义 / 外部参照的图元只出现在 `blocks` / `xrefs` 里，不能混进顶层
     // `entities`（模型空间与图纸空间才是绘图层）。
@@ -420,13 +613,13 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
     }
 
     // 图纸空间图元的句柄 → 布局名（供图元的 `layout` 字段）。
-    let mut paper_layouts: HashMap<Handle, &str> = HashMap::new();
+    let mut paper_layouts: HashMap<Handle, &'a str> = HashMap::new();
     for layout in &layouts {
         if !layout.name.eq_ignore_ascii_case("Model") {
             paper_layouts.insert(layout.block_record, layout.name);
         }
     }
-    let mut handle_layout: HashMap<u64, &str> = HashMap::new();
+    let mut handle_layout: HashMap<u64, &'a str> = HashMap::new();
     for record in doc.block_records.iter() {
         let Some(name) = paper_layouts.get(&record.handle) else {
             continue;
@@ -448,16 +641,34 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
         }
     }
 
-    let iterator = doc.entities();
-    let mut entities = Vec::with_capacity(iterator.size_hint().0);
-    let mut skipped = 0usize;
+    // 命名编组：只有文件里真的存在 ACAD_GROUP 字典时才收集句柄→下标，
+    // 避免给 356 万图元的普通图纸白建一张索引表（sidecar 直接 no_groups）。
+    let group_entries: Vec<(&'a str, Handle)> = if options.no_groups {
+        Vec::new()
+    } else {
+        match doc.objects.get(&doc.header.acad_group_dict_handle) {
+            Some(ObjectType::Dictionary(dictionary)) => dictionary
+                .entries
+                .iter()
+                .map(|(name, handle)| (name.as_str(), *handle))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let need_index = !group_entries.is_empty();
+
+    // ── 顶层图元 ──────────────────────────────────────────
     let mut bbox = BBox2::new();
+    let mut top_entities = 0usize;
+    let mut truncated = false;
     // 已收录实体的句柄：用于最后兜底（不属于任何块记录的孤儿图元）
     let mut seen: HashSet<u64> = HashSet::new();
-
+    // 编组成员是"顶层 entries 的下标"；没有编组时这张表不建。
     let mut handle_index: HashMap<u64, usize> = HashMap::new();
-    for entity in iterator {
-        if block_entity_handles.contains(&entity.common().handle.value()) {
+
+    'entities: for entity in doc.entities() {
+        let handle = entity.common().handle.value();
+        if block_entity_handles.contains(&handle) {
             continue;
         }
         let mut flat = flatten(entity);
@@ -473,92 +684,168 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
         if flat.kind == "viewport" && flat.viewport_id == Some(1) {
             continue;
         }
-        if flat.kind == "other" {
-            skipped += 1;
+        // 顶层候选（含后面被图层过滤掉的）都算"见过"，兜底扫描不会重复输出。
+        seen.insert(handle);
+        if let Some(filter) = layer_filter {
+            if !filter.contains(flat.layer) {
+                continue;
+            }
         }
-        // 图纸空间图元带上所属布局名；模型/块定义里的图元留空。
-        if let Some(name) = handle_layout.get(&entity.common().handle.value()) {
+        if options
+            .max_entities
+            .is_some_and(|limit| top_entities >= limit)
+        {
+            truncated = true;
+            break 'entities;
+        }
+        if flat.kind == "other" {
+            summary.skipped += 1;
+        }
+        // 图纸空间图元带上所属布局名；模型 / 块定义里的图元留空。
+        if let Some(name) = handle_layout.get(&handle) {
             flat.layout = Some(*name);
         }
+        if options.include_handles {
+            flat.handle = Some(handle);
+        }
         include_bbox(&mut bbox, &flat);
-        let handle = entity.common().handle.value();
-        seen.insert(handle);
-        handle_index.insert(handle, entities.len());
-        entities.push(flat);
+        if need_index {
+            handle_index.insert(handle, top_entities);
+        }
+        top_entities += 1;
+        sink.entity(flat)?;
     }
 
     // 兜底：不属于模型空间 / 图纸空间 / 任何块定义的图元也要出现（不静默丢）。
-    for entity in doc.entities() {
-        let handle_value = entity.common().handle.value();
-        if seen.contains(&handle_value) || block_entity_handles.contains(&handle_value) {
-            continue;
-        }
-        let flat = flatten(entity);
-        if flat.kind == "insert"
-            && flat
-                .block_name
-                .is_some_and(|name| xref_names.contains(name))
-        {
-            continue;
-        }
-        if flat.kind == "viewport" && flat.viewport_id == Some(1) {
-            continue;
-        }
-        if flat.kind == "other" {
-            skipped += 1;
-        }
-        let mut flat = flat;
-        if let Some(name) = handle_layout.get(&entity.common().handle.value()) {
-            flat.layout = Some(*name);
-        }
-        include_bbox(&mut bbox, &flat);
-        let handle = entity.common().handle.value();
-        handle_index.insert(handle, entities.len());
-        entities.push(flat);
-    }
-
-    // ── 块定义 ──────────────────────────────────────────────
-    let mut blocks: Vec<BlockJson<'_>> = Vec::new();
-    for record in doc.block_records.iter() {
-        if record.is_model_space() || record.is_paper_space() {
-            continue;
-        }
-        if record.flags.is_xref || record.flags.is_xref_overlay {
-            continue;
-        }
-        let mut block_entities = Vec::new();
-        for handle in &record.entity_handles {
-            let Some(entity) = doc.get_entity(*handle) else {
+    // 截断模式下不再扫尾——再扫就是输出上限之外的东西了。
+    if !truncated {
+        for entity in doc.entities() {
+            let handle = entity.common().handle.value();
+            if seen.contains(&handle) || block_entity_handles.contains(&handle) {
                 continue;
-            };
-            let flat = flatten(entity);
+            }
+            let mut flat = flatten(entity);
+            if flat.kind == "insert"
+                && flat
+                    .block_name
+                    .is_some_and(|name| xref_names.contains(name))
+            {
+                continue;
+            }
+            if flat.kind == "viewport" && flat.viewport_id == Some(1) {
+                continue;
+            }
+            if let Some(filter) = layer_filter {
+                if !filter.contains(flat.layer) {
+                    continue;
+                }
+            }
+            // 兜底扫描同样受 `--max-entities` 约束
+            if options
+                .max_entities
+                .is_some_and(|limit| top_entities >= limit)
+            {
+                truncated = true;
+                break;
+            }
             if flat.kind == "other" {
-                skipped += 1;
+                summary.skipped += 1;
+            }
+            if let Some(name) = handle_layout.get(&handle) {
+                flat.layout = Some(*name);
+            }
+            if options.include_handles {
+                flat.handle = Some(handle);
             }
             include_bbox(&mut bbox, &flat);
-            block_entities.push(flat);
+            if need_index {
+                handle_index.insert(handle, top_entities);
+            }
+            top_entities += 1;
+            sink.entity(flat)?;
         }
-        blocks.push(BlockJson {
-            name: record.name.as_str(),
-            base_point: [
-                record.base_point.x,
-                record.base_point.y,
-                record.base_point.z,
-            ],
-            description: record.description.as_str(),
-            anonymous: record.flags.anonymous
-                || (record.name.starts_with('*')
-                    && !record.is_model_space()
-                    && !record.is_paper_space()),
-            entities: block_entities,
-        });
     }
 
-    // ── 外部参照表 ──────────────────────────────────────────
-    let mut xrefs: Vec<XrefJson<'_>> = Vec::new();
+    // ── 块定义 ────────────────────────────────────────────
+    //
+    // `--max-entities` 的预算**同时约束块内图元**（真实图纸里 3.56M 图元有
+    // 3.54M 在块定义里，只数顶层等于没截断）。块按**整块**输出：装不下的块
+    // 整块丢弃，不产出"看起来正常但少了图元"的半块。
+    let mut block_entity_total = 0usize;
+    if !truncated && !options.no_blocks {
+        'blocks: for record in &block_defs {
+            let mut block_entities = Vec::new();
+            let mut pending_skipped = 0usize;
+            let mut block_too_big = false;
+            for handle in &record.entity_handles {
+                let Some(entity) = doc.get_entity(*handle) else {
+                    continue;
+                };
+                let mut flat = flatten(entity);
+                if let Some(filter) = layer_filter {
+                    if !filter.contains(flat.layer) {
+                        continue;
+                    }
+                }
+                if let Some(limit) = options.max_entities {
+                    if top_entities + block_entity_total + block_entities.len() >= limit {
+                        block_too_big = true;
+                        break;
+                    }
+                }
+                if flat.kind == "other" {
+                    pending_skipped += 1;
+                }
+                if options.include_handles {
+                    flat.handle = Some(handle.value());
+                }
+                include_bbox(&mut bbox, &flat);
+                block_entities.push(flat);
+            }
+            if block_too_big {
+                truncated = true;
+                break 'blocks;
+            }
+            // 只有真的输出这个块，才把它计入 skipped / bbox 统计
+            summary.skipped += pending_skipped;
+            block_entity_total += block_entities.len();
+            summary.blocks += 1;
+            sink.block(BlockJson {
+                name: record.name.as_str(),
+                base_point: [
+                    record.base_point.x,
+                    record.base_point.y,
+                    record.base_point.z,
+                ],
+                description: record.description.as_str(),
+                anonymous: record.flags.anonymous
+                    || (record.name.starts_with('*')
+                        && !record.is_model_space()
+                        && !record.is_paper_space()),
+                entities: block_entities,
+            })?;
+        }
+    }
+
+    // 截断警告：等块也走完再发（截断可能发生在块里，而不是顶层）。
+    if truncated {
+        let limit = options.max_entities.unwrap_or(0);
+        let emitted = top_entities + block_entity_total;
+        let remaining = total_entities.saturating_sub(emitted);
+        sink.warning(WarningJson {
+            code: "truncated",
+            message: format!(
+                "已达到 --max-entities {limit} 上限，其余图元未输出（文件共 {total_entities} 个图元）"
+            ),
+            detail: Some(remaining as u64),
+        })?;
+    }
+
+    // ── 外部参照表（只元数据，不解析嵌套文件）────────────────
     for record in &xref_blocks {
         let insert = xref_inserts.get(record.name.as_str());
-        xrefs.push(XrefJson {
+        summary.xrefs += 1;
+        sink.xref(XrefJson {
             name: record.name.as_str(),
             path: record.xref_path.as_str(),
             insert_point: insert.map(|insert| {
@@ -575,68 +862,150 @@ pub fn read_drawing_json(bytes: &[u8], format: &str) -> Result<String, String> {
             rotation: insert.and_then(|insert| (insert.rotation != 0.0).then_some(insert.rotation)),
             overlay: record.flags.is_xref_overlay,
             unloaded: record.flags.is_xref_unloaded,
-        });
+        })?;
     }
 
-    // ── 命名编组（ACAD_GROUP 字典：键是组名，值是 GROUP 对象）────────
-    let mut groups: Vec<GroupJson<'_>> = Vec::new();
-    if let Some(ObjectType::Dictionary(dictionary)) = doc
-        .objects
-        .get(&doc.header.acad_group_dict_handle)
-        .map(|object| object)
-    {
-        for (name, handle) in &dictionary.entries {
-            let Some(ObjectType::Group(group)) = doc.objects.get(handle) else {
+    // ── 图纸空间布局（`Model` 不进列表）────────────────────
+    if !options.no_layouts {
+        for layout in &layouts {
+            if layout.name.eq_ignore_ascii_case("Model") {
                 continue;
-            };
-            let members: Vec<usize> = group
-                .entities
-                .iter()
-                .filter_map(|handle| handle_index.get(&handle.value()).copied())
-                .collect();
-            groups.push(GroupJson {
-                name: name.as_str(),
-                description: group.description.as_str(),
-                unselectable: !group.selectable,
-                entities: members,
-            });
+            }
+            summary.layouts += 1;
+            sink.layout(LayoutJson {
+                name: layout.name,
+                tab_order: layout.tab_order,
+                paper_width: layout.paper_width,
+                paper_height: layout.paper_height,
+                flags: layout.flags,
+                plot_rotation: layout.plot_rotation,
+            })?;
         }
     }
 
-    let layouts_out: Vec<LayoutJson<'_>> = layouts
-        .iter()
-        .filter(|layout| !layout.name.eq_ignore_ascii_case("Model"))
-        .map(|layout| LayoutJson {
-            name: layout.name,
-            tab_order: layout.tab_order,
-            paper_width: layout.paper_width,
-            paper_height: layout.paper_height,
-            flags: layout.flags,
-            plot_rotation: layout.plot_rotation,
-        })
-        .collect();
+    // ── 命名编组（ACAD_GROUP 字典：键是组名，值是 GROUP 对象）────
+    for (name, handle) in &group_entries {
+        let Some(ObjectType::Group(group)) = doc.objects.get(handle) else {
+            continue;
+        };
+        let members: Vec<usize> = group
+            .entities
+            .iter()
+            .filter_map(|entity| handle_index.get(&entity.value()).copied())
+            .collect();
+        summary.groups += 1;
+        sink.group(GroupJson {
+            name,
+            description: group.description.as_str(),
+            unselectable: !group.selectable,
+            entities: members,
+        })?;
+    }
 
-    let bbox = if entities.is_empty() && blocks.iter().all(|block| block.entities.is_empty()) {
+    summary.bbox = if top_entities == 0 && block_entity_total == 0 {
         None
     } else {
         Some([bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y])
     };
+    summary.entities = top_entities;
+    summary.block_entities = block_entity_total;
+    summary.truncated = truncated;
+    Ok(summary)
+}
 
-    let payload = DrawingJson {
-        format: resolved,
-        layers,
-        layer_colors,
-        entities,
-        bbox,
-        skipped,
-        insunits,
-        blocks,
-        layouts: layouts_out,
-        xrefs,
-        groups,
-    };
+/// `read_drawing_json` 的收集器：把流事件攒回原来的整份 JSON 结构。
+struct DrawingBuilder<'a> {
+    format: &'static str,
+    layers: Vec<&'a str>,
+    layer_colors: Vec<LayerColorJson<'a>>,
+    entities: Vec<EntityJson<'a>>,
+    blocks: Vec<BlockJson<'a>>,
+    layouts: Vec<LayoutJson<'a>>,
+    xrefs: Vec<XrefJson<'a>>,
+    groups: Vec<GroupJson<'a>>,
+    insunits: Option<i16>,
+}
 
-    serde_json::to_string(&payload).map_err(|e| format!("序列化失败: {e}"))
+impl<'a> DrawingBuilder<'a> {
+    fn new(format: &'static str) -> Self {
+        Self {
+            format,
+            layers: Vec::new(),
+            layer_colors: Vec::new(),
+            entities: Vec::new(),
+            blocks: Vec::new(),
+            layouts: Vec::new(),
+            xrefs: Vec::new(),
+            groups: Vec::new(),
+            insunits: None,
+        }
+    }
+
+    fn finish(self, summary: StreamSummary) -> DrawingJson<'a> {
+        DrawingJson {
+            format: self.format,
+            layers: self.layers,
+            layer_colors: self.layer_colors,
+            entities: self.entities,
+            bbox: summary.bbox,
+            skipped: summary.skipped,
+            insunits: self.insunits,
+            blocks: self.blocks,
+            layouts: self.layouts,
+            xrefs: self.xrefs,
+            groups: self.groups,
+        }
+    }
+}
+
+impl<'a> DrawingSink<'a> for DrawingBuilder<'a> {
+    fn header(&mut self, header: HeaderJson<'a>) -> Result<(), String> {
+        self.insunits = header.units;
+        for layer in header.layers {
+            self.layers.push(layer.name);
+            // 头部只给了颜色；能进 layerColors 的口径与 layer_color_entry 一致：
+            // 有 rgb 才算"某个颜色"（索引色已在头部换算成 rgb）。
+            if let Some(rgb) = layer.color {
+                self.layer_colors.push(LayerColorJson {
+                    name: layer.name,
+                    aci: layer.aci,
+                    rgb: Some(rgb),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn entity(&mut self, entity: EntityJson<'a>) -> Result<(), String> {
+        self.entities.push(entity);
+        Ok(())
+    }
+
+    fn block(&mut self, block: BlockJson<'a>) -> Result<(), String> {
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    fn xref(&mut self, xref: XrefJson<'a>) -> Result<(), String> {
+        self.xrefs.push(xref);
+        Ok(())
+    }
+
+    fn layout(&mut self, layout: LayoutJson<'a>) -> Result<(), String> {
+        self.layouts.push(layout);
+        Ok(())
+    }
+
+    fn group(&mut self, group: GroupJson<'a>) -> Result<(), String> {
+        self.groups.push(group);
+        Ok(())
+    }
+
+    fn warning(&mut self, _warning: WarningJson) -> Result<(), String> {
+        // read_drawing_json 不做投影（没有 max_entities / --layers），
+        // 这里不会收到 warning；真收到也忽略，整份 JSON 没有 warning 通道。
+        Ok(())
+    }
 }
 
 fn include_bbox(bbox: &mut BBox2, flat: &EntityJson<'_>) {

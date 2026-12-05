@@ -1,0 +1,16 @@
+[package]
+name = "draft-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DWG/DXF 原生 sidecar：流式 NDJSON（供 bio 桌面端解析大图纸）"
+
+[[bin]]
+name = "draft-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+draft-io = { path = "../draft-io" }
+acadrust.workspace = true
+serde.workspace = true
+serde_json.workspace = true

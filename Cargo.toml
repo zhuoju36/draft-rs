@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/draft-io", "crates/draft-geom"]
+members = ["crates/draft-io", "crates/draft-geom", "crates/draft-sidecar"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,8 +10,10 @@ license = "MIT"
 
 [workspace.dependencies]
 # MPL-2.0（文件级 copyleft，见 bio 的 ADR-0004 / ADR-0010）
-# default-features = false 去掉 rayon，否则 wasm32 不可用
-acadrust = { version = "0.6", default-features = false }
+# default-features = false 去掉 rayon，否则 wasm32 不可用。
+# 0.6.9：原生 DWG 解析可在 218MB 真实图纸上完成；0.6.8 的 wasm 路径
+# 会 >60s 后 `unreachable`（见 crates/draft-sidecar/README.md 的实测）。
+acadrust = { version = "0.6.9", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wasm-bindgen = "0.2"
@@ -21,10 +23,24 @@ js-sys = "0.3"
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# 必须是 unwind：draft-sidecar 的原生进程用 `catch_unwind` 兜住 acadrust
+# 内部 panic（截图/损坏文件），把 panic 信息写进 stderr 并转成可读错误。
+# wasm32-unknown-unknown 没有展开表，rustc 会自动退化成 abort，
+# 所以 wasm 产物与体积不受影响（`wasm-pack build --release` 已实测通过）。
+panic = "unwind"
 # 不要 strip：会破坏 wasm 的 target_features 段（femrs 的教训）
 
-# 几何内核是纯计算热点，优先速度；格式解析（draft-io）保持 "z" 控体积。
+# 几何内核与 sidecar 侧的原生解析是计算热点，优先速度；
+# wasm 产物（draft-io）保持 "z" 控体积。
 # Cargo 允许按包覆盖 opt-level（lto 只能全局设）。
 [profile.release.package.draft-geom]
+opt-level = 3
+
+[profile.release.package.draft-sidecar]
+opt-level = 3
+
+[profile.release.package.draft-io]
+opt-level = 3
+
+[profile.release.package.acadrust]
 opt-level = 3
