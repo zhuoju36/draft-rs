@@ -17,8 +17,8 @@ use acadrust::entities::{
 };
 use acadrust::io::dxf::DxfWriter;
 use acadrust::objects::{Group, ObjectType};
-use acadrust::tables::{BlockRecord, Layer};
-use acadrust::types::{Color, Handle, Vector2, Vector3};
+use acadrust::tables::{BlockRecord, DimStyle, Layer, TextStyle};
+use acadrust::types::{aci_to_rgb, Color, Handle, Vector2, Vector3};
 use serde::Deserialize;
 
 /// 写入用的块属性。
@@ -44,6 +44,15 @@ struct InEntity<'a> {
     points: Vec<f64>,
     #[serde(default, borrow)]
     text: Option<&'a str>,
+    /// 文字高度（图纸单位；仅 `text`）。缺省 300：与历史写出行为一致。
+    #[serde(default, rename = "textHeight")]
+    text_height: Option<f64>,
+    /// 文字宽高比（仅 `text`）。缺省 1。
+    #[serde(default, rename = "widthFactor")]
+    width_factor: Option<f64>,
+    /// 文字倾斜角（弧度，仅 `text`）。缺省 0。
+    #[serde(default)]
+    oblique: Option<f64>,
     /// 扁平 `[x,y,z,…]`；`line` / `point` / `polyline3d` / `face3d` / `insert` /
     /// `dimension` 用它保留真实 Z。
     #[serde(default)]
@@ -184,6 +193,56 @@ struct InLayerColor<'a> {
     rgb: Option<&'a str>,
 }
 
+/// 写入用的标注样式（与读出的 `DimStyleJson` 对齐）。
+///
+/// 全部参数可选：缺省字段沿用 acadrust 的新建默认值（DIMTXT/DIMASZ=2.5 等），
+/// 因此旧调用方只给名字也能写出一个合法样式。
+#[derive(Deserialize)]
+struct InDimStyle<'a> {
+    #[serde(borrow)]
+    name: &'a str,
+    #[serde(default, rename = "textHeight")]
+    text_height: Option<f64>,
+    #[serde(default, rename = "arrowSize")]
+    arrow_size: Option<f64>,
+    #[serde(default, rename = "extensionOffset")]
+    extension_offset: Option<f64>,
+    #[serde(default, rename = "extensionExtend")]
+    extension_extend: Option<f64>,
+    #[serde(default, rename = "dimLineGap")]
+    dim_line_gap: Option<f64>,
+    #[serde(default)]
+    precision: Option<i16>,
+    #[serde(default)]
+    scale: Option<f64>,
+    #[serde(default, rename = "textStyle", borrow)]
+    text_style: Option<&'a str>,
+    /// `#rrggbb`；DXF 只存索引色，写出时取**最接近**的 ACI（见 `nearest_aci`）。
+    #[serde(default, borrow)]
+    color: Option<&'a str>,
+}
+
+/// 写入用的文字样式（与读出的 `TextStyleJson` 对齐）。
+///
+/// 注意：DXF 的 STYLE 表没有颜色字段，所以这里**没有** color——不接受一个
+/// 写不进文件的参数（免得用户改了却静默丢失）。
+#[derive(Deserialize)]
+struct InTextStyle<'a> {
+    #[serde(borrow)]
+    name: &'a str,
+    #[serde(default, rename = "fontFamily", borrow)]
+    font_family: Option<&'a str>,
+    #[serde(default, rename = "bigFont", borrow)]
+    big_font: Option<&'a str>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(default, rename = "widthFactor")]
+    width_factor: Option<f64>,
+    /// 倾斜角（弧度）。
+    #[serde(default)]
+    oblique: Option<f64>,
+}
+
 /// 写入用的图纸。
 #[derive(Deserialize)]
 struct InDrawing<'a> {
@@ -204,6 +263,18 @@ struct InDrawing<'a> {
     xrefs: Vec<InXref<'a>>,
     #[serde(default)]
     groups: Vec<InGroup<'a>>,
+    /// 标注样式表；缺省时保留 CadDocument 自带的 Standard。
+    #[serde(default, rename = "dimStyles")]
+    dim_styles: Vec<InDimStyle<'a>>,
+    /// 文字样式表；缺省时保留 CadDocument 自带的 Standard。
+    #[serde(default, rename = "textStyles")]
+    text_styles: Vec<InTextStyle<'a>>,
+    /// 当前标注样式名；缺省 Standard。
+    #[serde(default, rename = "dimStyleCurrent", borrow)]
+    dim_style_current: Option<&'a str>,
+    /// 当前文字样式名；缺省 Standard。
+    #[serde(default, rename = "textStyleCurrent", borrow)]
+    text_style_current: Option<&'a str>,
 }
 
 fn v3(x: f64, y: f64, z: f64) -> Vector3 {
@@ -280,6 +351,236 @@ fn apply_layer_colors(document: &mut CadDocument, colors: &[InLayerColor<'_>]) {
     }
 }
 
+/// 取与 `#rrggbb` **最接近**的 ACAD 索引色（1–255）。
+///
+/// DXF 的 DIMSTYLE 只有 `DIMCLRD` 之类的索引色字段（真彩色不在表记录里），
+/// 所以界面选的真彩色写回时会落成最接近的索引色——这是有损但**可读**的
+/// 换算（见报告「限制」一节），不会静默丢掉颜色。
+fn nearest_aci(text: &str) -> Option<i16> {
+    let (r, g, b) = parse_hex_color(text)?;
+    let mut best: Option<i16> = None;
+    let mut best_distance = i32::MAX;
+    for index in 1u16..=255 {
+        let Some((cr, cg, cb)) = aci_to_rgb(index as u8) else {
+            continue;
+        };
+        let dr = r as i32 - cr as i32;
+        let dg = g as i32 - cg as i32;
+        let db = b as i32 - cb as i32;
+        let distance = dr * dr + dg * dg + db * db;
+        if distance < best_distance {
+            best_distance = distance;
+            best = Some(index as i16);
+        }
+    }
+    best
+}
+
+/// 把输入里的文字样式 / 标注样式写进 DXF 表，并设置当前样式。
+///
+/// 顺序不能反：标注样式引用文字样式的**句柄**（DIMTXSTY 组码 340），所以必须
+/// 先建 STYLE 表、再建 DIMSTYLE 表。表项用 `add_or_replace`：同名（不区分
+/// 大小写）覆盖而不是叠加，否则 AutoCAD 会把后一条当成重名样式。
+fn apply_style_tables(document: &mut CadDocument, input: &InDrawing<'_>) -> Result<(), String> {
+    // ── 文字样式（STYLE）──────────────────────────────────────
+    let mut text_names: Vec<&str> = Vec::new();
+    for (index, style) in input.text_styles.iter().enumerate() {
+        if style.name.is_empty() {
+            return Err(format!("第 {index} 个文字样式没有名字"));
+        }
+        if text_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(style.name))
+        {
+            return Err(format!(
+                "文字样式名 {:?} 重复（DXF 表名不区分大小写）",
+                style.name
+            ));
+        }
+        text_names.push(style.name);
+        let existing = document
+            .text_styles
+            .get(style.name)
+            .map(|entry| entry.handle);
+        let mut built = document
+            .text_styles
+            .get(style.name)
+            .cloned()
+            .unwrap_or_else(|| TextStyle::new(style.name));
+        built.handle = existing.unwrap_or_else(|| document.allocate_handle());
+        built.name = style.name.to_string();
+        if let Some(font) = style.font_family {
+            let font = font.trim();
+            if !font.is_empty() {
+                // 组码 3 是"主字体文件名"：SHX 与 TTF 文件都写这里。TrueType
+                // 族名在 acadrust 里走 XDATA，读写两边不一致的话 AutoCAD 会
+                // 只认文件名——这里统一用文件名，读回时作为字体族展示。
+                built.font_file = font.to_string();
+                built.true_type_font = String::new();
+            }
+        }
+        if let Some(big_font) = style.big_font {
+            built.big_font_file = big_font.trim().to_string();
+        }
+        if let Some(height) = style.height {
+            built.height = if height.is_finite() && height > 0.0 {
+                height
+            } else {
+                0.0
+            };
+        }
+        if let Some(factor) = style.width_factor {
+            built.width_factor = if factor.is_finite() && factor > 0.0 {
+                factor
+            } else {
+                1.0
+            };
+        }
+        if let Some(oblique) = style.oblique {
+            built.oblique_angle = if oblique.is_finite() { oblique } else { 0.0 };
+        }
+        document.text_styles.add_or_replace(built);
+    }
+
+    // ── 标注样式（DIMSTYLE）─────────────────────────────────────
+    let mut dim_names: Vec<&str> = Vec::new();
+    for (index, style) in input.dim_styles.iter().enumerate() {
+        if style.name.is_empty() {
+            return Err(format!("第 {index} 个标注样式没有名字"));
+        }
+        if dim_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(style.name))
+        {
+            return Err(format!(
+                "标注样式名 {:?} 重复（DXF 表名不区分大小写）",
+                style.name
+            ));
+        }
+        dim_names.push(style.name);
+        let existing = document
+            .dim_styles
+            .get(style.name)
+            .map(|entry| entry.handle);
+        let mut built = document
+            .dim_styles
+            .get(style.name)
+            .cloned()
+            .unwrap_or_else(|| DimStyle::new(style.name));
+        built.handle = existing.unwrap_or_else(|| document.allocate_handle());
+        built.name = style.name.to_string();
+        if let Some(value) = style.text_height {
+            built.dimtxt = value.max(0.0);
+        }
+        if let Some(value) = style.arrow_size {
+            built.dimasz = value.max(0.0);
+        }
+        if let Some(value) = style.extension_offset {
+            built.dimexo = value.max(0.0);
+        }
+        if let Some(value) = style.extension_extend {
+            built.dimexe = value.max(0.0);
+        }
+        if let Some(value) = style.dim_line_gap {
+            built.dimgap = value.max(0.0);
+        }
+        if let Some(value) = style.precision {
+            built.dimdec = value.clamp(0, 6);
+        }
+        if let Some(value) = style.scale {
+            built.dimscale = if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                1.0
+            };
+        }
+        let text_style = style.text_style.unwrap_or("Standard");
+        // 悬空引用**报错**而不是偷偷换成 Standard：写进文件的 DIMTXSTY 必须
+        // 指向真实存在的 STYLE（bio 层会在保存前回退并给 warning）。
+        let Some(target) = document.text_styles.get(text_style) else {
+            return Err(format!(
+                "标注样式 {:?} 引用了不存在的文字样式 {text_style:?}：\n                 请在同一份输入的 textStyles 里声明它（调用方应回退 Standard）",
+                style.name
+            ));
+        };
+        built.dimtxsty = target.name.clone();
+        built.dimtxsty_handle = target.handle;
+        if let Some(color) = style.color {
+            if let Some(index) = nearest_aci(color) {
+                // 一条 DIMSTYLE 只有三个颜色字段：线 / 界线 / 文字。契约里
+                // 只有一个 `color`，因此三个都写同一个索引色（同一语义）。
+                built.dimclrd = index;
+                built.dimclre = index;
+                built.dimclrt = index;
+            }
+        }
+        document.dim_styles.add_or_replace(built);
+    }
+
+    // ── 当前样式：名字必须在表里；否则报错而不是静默改回 Standard ──
+    let text_current = input.text_style_current.unwrap_or("Standard");
+    let text_current = match document.text_styles.get(text_current) {
+        Some(style) => (style.name.clone(), style.handle),
+        None => {
+            return Err(format!(
+                "当前文字样式 {text_current:?} 不在文字样式表里：请先声明该样式，或改用 Standard"
+            ))
+        }
+    };
+    document.header.current_text_style_name = text_current.0;
+    document.header.current_text_style_handle = text_current.1;
+
+    let dim_current = input.dim_style_current.unwrap_or("Standard");
+    let dim_current = match document.dim_styles.get(dim_current) {
+        Some(style) => (style.name.clone(), style.handle),
+        None => {
+            return Err(format!(
+                "当前标注样式 {dim_current:?} 不在标注样式表里：请先声明该样式，或改用 Standard"
+            ))
+        }
+    };
+    document.header.current_dimstyle_name = dim_current.0;
+    document.header.current_dimstyle_handle = dim_current.1;
+    Ok(())
+}
+
+/// 校验图元引用的样式名都存在。
+///
+/// 调用方（bio-draft）应在写出**之前**把悬空引用回退成 Standard 并给 warning；
+/// 这里仍要拒绝，否则落盘的是"指向不存在样式的标注"，重开图纸时才暴露。
+fn validate_style_references(document: &CadDocument, input: &InDrawing<'_>) -> Result<(), String> {
+    let check = |entity: &InEntity<'_>, where_: &str| -> Result<(), String> {
+        let Some(name) = entity.style else {
+            return Ok(());
+        };
+        if name.is_empty() {
+            return Ok(());
+        }
+        let exists = match entity.kind {
+            "dimension" => document.dim_styles.get(name).is_some(),
+            // 其余 kind 的 `style` 字段不参与 DXF 表引用（例如 line 没有样式）。
+            "text" => document.text_styles.get(name).is_some(),
+            _ => return Ok(()),
+        };
+        if exists {
+            return Ok(());
+        }
+        Err(format!(
+            "{where_}（{}）引用了不存在的样式 {name:?}：\n             请在同一份输入的 dimStyles / textStyles 里声明它（调用方应回退 Standard）",
+            entity.kind
+        ))
+    };
+    for (index, entity) in input.entities.iter().enumerate() {
+        check(entity, &format!("第 {index} 个图元"))?;
+    }
+    for block in &input.blocks {
+        for (index, entity) in block.entities.iter().enumerate() {
+            check(entity, &format!("块 {:?} 的第 {index} 个图元", block.name))?;
+        }
+    }
+    Ok(())
+}
+
 /// 把扁平 JSON 写成 DXF（ASCII，R2000）。
 ///
 /// 未识别的 `kind` 会**报错而不是静默丢弃**——静默丢图元比报错危险得多。
@@ -313,6 +614,10 @@ pub fn write_dxf_json(json: &str) -> Result<Vec<u8>, String> {
     }
     // P325：图层颜色在图层表建好之后再应用（add_or_replace 会重置成默认白）。
     apply_layer_colors(&mut document, &input.layer_colors);
+
+    // 样式表（STYLE 先于 DIMSTYLE：标注样式引用文字样式句柄）+ 当前样式。
+    apply_style_tables(&mut document, &input)?;
+    validate_style_references(&document, &input)?;
 
     // ── 布局：按输入重建（默认的 Layout1 在输入没提及时移除）────────
     let declared_layouts: Vec<&str> = input.layouts.iter().map(|layout| layout.name).collect();
@@ -742,7 +1047,19 @@ fn build_entity(
             text.common.layer = layer;
             text.insertion_point = v3(p[0], p[1], 0.0);
             text.value = entity.text.unwrap_or_default().to_string();
-            text.height = 300.0;
+            // 高度/宽高比/倾斜/旋转/样式名都读回来了：不写回等于"改样式再存盘
+            // 就把文字自身的排版丢掉"。缺省高度 300 与历史输出一致。
+            text.height = match entity.text_height {
+                Some(height) if height.is_finite() && height > 0.0 => height,
+                _ => 300.0,
+            };
+            text.rotation = entity.rotation.unwrap_or(0.0);
+            text.width_factor = match entity.width_factor {
+                Some(factor) if factor.is_finite() && factor > 0.0 => factor,
+                _ => 1.0,
+            };
+            text.oblique_angle = entity.oblique.unwrap_or(0.0);
+            text.style = entity.style.unwrap_or("Standard").to_string();
             EntityType::Text(text)
         }
         "insert" => {

@@ -80,6 +80,15 @@ pub struct EntityJson<'a> {
     /// 文字内容（`text` 的文字、`dimension` 的文字覆盖）
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<&'a str>,
+    /// 文字高度（图纸单位）：仅 `text`（DXF 组码 40）。缺省时由渲染方决定。
+    #[serde(rename = "textHeight", skip_serializing_if = "Option::is_none")]
+    text_height: Option<f64>,
+    /// 文字宽高比：仅 `text`（DXF 组码 41）。1 时不写。
+    #[serde(rename = "widthFactor", skip_serializing_if = "Option::is_none")]
+    width_factor: Option<f64>,
+    /// 文字倾斜角（弧度）：仅 `text`（DXF 组码 50 以度存储）。0 时不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oblique: Option<f64>,
     /// 扁平三维坐标 `[x0,y0,z0,x1,y1,z1,…]`。
     ///
     /// 仅 `line` / `point` / `polyline` / `polyline3d` / `face3d` / `insert` /
@@ -130,7 +139,9 @@ pub struct EntityJson<'a> {
     /// `dimension` 的实测值（DXF 组码 42）。
     #[serde(skip_serializing_if = "Option::is_none")]
     measurement: Option<f64>,
-    /// `dimension` 的标注样式名。
+    /// `dimension` / `text` 的样式名（标注样式 / 文字样式）。
+    ///
+    /// 空字符串不写：调用方按 `Standard` 处理（旧图没有样式表时也走这条路）。
     #[serde(skip_serializing_if = "Option::is_none")]
     style: Option<&'a str>,
     /// `dimension` 的文字附着点（1–9）。
@@ -283,6 +294,195 @@ fn rgb_hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
+/// 标注样式（DIMSTYLE 表项）的扁平表示。
+///
+/// 只输出绘图与界面真正用到的参数：文字高度、箭头大小、尺寸界线偏移/超出、
+/// 尺寸线间距、小数位、总比例、文字样式引用与颜色。DIMSTYLE 里其余几十个
+/// 字段（公差、换算单位、箭头块…）**不假装支持**：它们既没有进契约，也没有
+/// 对应的界面。
+#[derive(Serialize)]
+pub struct DimStyleJson<'a> {
+    /// 样式名
+    name: &'a str,
+    /// 标注文字高度（DIMTXT，图纸单位）
+    #[serde(rename = "textHeight")]
+    text_height: f64,
+    /// 箭头大小（DIMASZ，图纸单位）
+    #[serde(rename = "arrowSize")]
+    arrow_size: f64,
+    /// 尺寸界线相对原点的偏移（DIMEXO）
+    #[serde(rename = "extensionOffset")]
+    extension_offset: f64,
+    /// 尺寸界线超出尺寸线的长度（DIMEXE）
+    #[serde(rename = "extensionExtend")]
+    extension_extend: f64,
+    /// 尺寸线与文字的间隙（DIMGAP）
+    #[serde(rename = "dimLineGap")]
+    dim_line_gap: f64,
+    /// 线性标注小数位（DIMDEC，0–6）
+    precision: i16,
+    /// 标注总比例（DIMSCALE）
+    scale: f64,
+    /// 标注文字使用的文字样式名（DIMTXSTY）
+    #[serde(rename = "textStyle")]
+    text_style: &'a str,
+    /// 标注线/箭头/文字颜色 `#rrggbb`；`0`（ByBlock）或非法索引时不写。
+    ///
+    /// DXF 的 DIMSTYLE 只有索引色（DIMCLRD 组码 176）：这里按 ACAD 色表换算成
+    /// 可显示色，写回时再取**最接近**的索引色（见 `write.rs`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+}
+
+/// 文字样式（STYLE 表项）的扁平表示。
+///
+/// DXF 的 STYLE 表**没有颜色字段**：文字颜色只能来自图元/图层，所以这里
+/// 不提供 `color`（不伪造一个写不进文件的字段）。
+#[derive(Serialize)]
+pub struct TextStyleJson<'a> {
+    /// 样式名
+    name: &'a str,
+    /// 字体族：优先 TrueType 族名，没有时退回 SHX 字体文件名
+    #[serde(rename = "fontFamily")]
+    font_family: &'a str,
+    /// 大字体文件名（中文图纸常见 `bigfont.shx`）；没有时不写
+    #[serde(rename = "bigFont", skip_serializing_if = "str::is_empty")]
+    big_font: &'a str,
+    /// 固定文字高度（0 = 可变，由文字图元自己的高度决定）
+    height: f64,
+    /// 宽高比（组码 41）
+    #[serde(rename = "widthFactor")]
+    width_factor: f64,
+    /// 倾斜角（弧度；DXF 组码 50 以度存储）
+    oblique: f64,
+}
+
+/// DIMSTYLE 表 → 扁平列表。
+///
+/// 保证内置 `Standard` 一定在列表里：旧图（或最小 DXF）没有 DIMSTYLE 表时，
+/// 契约仍给出 `Standard`，调用方不必到处判空。
+fn collect_dim_styles(doc: &CadDocument) -> Vec<DimStyleJson<'_>> {
+    let mut styles: Vec<DimStyleJson<'_>> = doc
+        .dim_styles
+        .iter()
+        .map(|style| DimStyleJson {
+            name: style.name.as_str(),
+            text_height: style.dimtxt,
+            arrow_size: style.dimasz,
+            extension_offset: style.dimexo,
+            extension_extend: style.dimexe,
+            dim_line_gap: style.dimgap,
+            // DIMDEC 在畸形文件里可能是负数/超大值：夹到契约声明的 0–6。
+            precision: style.dimdec.clamp(0, 6),
+            scale: if style.dimscale.is_finite() && style.dimscale > 0.0 {
+                style.dimscale
+            } else {
+                1.0
+            },
+            text_style: style.dimtxsty.as_str(),
+            color: dimstyle_color(style.dimclrd),
+        })
+        .collect();
+    if !styles
+        .iter()
+        .any(|style| style.name.eq_ignore_ascii_case("Standard"))
+    {
+        styles.push(DimStyleJson {
+            name: "Standard",
+            text_height: 2.5,
+            arrow_size: 2.5,
+            extension_offset: 0.625,
+            extension_extend: 1.25,
+            dim_line_gap: 0.625,
+            precision: 2,
+            scale: 1.0,
+            text_style: "Standard",
+            color: None,
+        });
+    }
+    styles
+}
+
+/// DIMCLRD 索引色 → `#rrggbb`；0（ByBlock）、负值、超出 ACAD 色表时不写。
+fn dimstyle_color(index: i16) -> Option<String> {
+    if !(1..=255).contains(&index) {
+        return None;
+    }
+    let (r, g, b) = aci_to_rgb(index as u8)?;
+    Some(rgb_hex(r, g, b))
+}
+
+/// STYLE 表 → 扁平列表（保证 `Standard` 存在，理由同 [`collect_dim_styles`]）。
+fn collect_text_styles(doc: &CadDocument) -> Vec<TextStyleJson<'_>> {
+    let mut styles: Vec<TextStyleJson<'_>> = doc
+        .text_styles
+        .iter()
+        .map(|style| TextStyleJson {
+            name: style.name.as_str(),
+            font_family: text_style_font(style),
+            big_font: style.big_font_file.as_str(),
+            height: if style.height.is_finite() && style.height > 0.0 {
+                style.height
+            } else {
+                0.0
+            },
+            width_factor: if style.width_factor.is_finite() && style.width_factor > 0.0 {
+                style.width_factor
+            } else {
+                1.0
+            },
+            oblique: if style.oblique_angle.is_finite() {
+                style.oblique_angle
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    if !styles
+        .iter()
+        .any(|style| style.name.eq_ignore_ascii_case("Standard"))
+    {
+        styles.push(TextStyleJson {
+            name: "Standard",
+            font_family: "txt",
+            big_font: "",
+            height: 0.0,
+            width_factor: 1.0,
+            oblique: 0.0,
+        });
+    }
+    styles
+}
+
+/// 文字样式的字体族：TrueType 族名优先，其次 SHX 文件名。
+fn text_style_font(style: &acadrust::tables::TextStyle) -> &str {
+    if !style.true_type_font.trim().is_empty() {
+        style.true_type_font.trim()
+    } else {
+        style.font_file.as_str()
+    }
+}
+
+/// 当前样式名：header 里写了**且表里真的有**就用（保持表里的原大小写），
+/// 否则回退 `Standard`——旧图没有 `$DIMSTYLE` / `$TEXTSTYLE` 时不能返回空串。
+fn resolve_current_name<'a>(declared: &'a str, available: &[&'a str]) -> &'a str {
+    let declared = declared.trim();
+    if !declared.is_empty() {
+        if let Some(name) = available
+            .iter()
+            .copied()
+            .find(|name| name.eq_ignore_ascii_case(declared))
+        {
+            return name;
+        }
+    }
+    available
+        .iter()
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case("Standard"))
+        .unwrap_or("Standard")
+}
+
 /// 取图层表里一个图层的颜色；不是"某个颜色"时返回 `None`。
 fn layer_color_entry(layer: &Layer) -> Option<LayerColorJson<'_>> {
     match layer.color {
@@ -334,6 +534,18 @@ pub struct DrawingJson<'a> {
     /// 命名编组。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     groups: Vec<GroupJson<'a>>,
+    /// 标注样式表（DIMSTYLE）；没有表时也有内置 `Standard`。
+    #[serde(rename = "dimStyles")]
+    dim_styles: Vec<DimStyleJson<'a>>,
+    /// 文字样式表（STYLE）；没有表时也有内置 `Standard`。
+    #[serde(rename = "textStyles")]
+    text_styles: Vec<TextStyleJson<'a>>,
+    /// 当前标注样式名（`$DIMSTYLE`）。
+    #[serde(rename = "dimStyleCurrent")]
+    dim_style_current: &'a str,
+    /// 当前文字样式名（`$TEXTSTYLE`）。
+    #[serde(rename = "textStyleCurrent")]
+    text_style_current: &'a str,
 }
 
 /// 流式头部的计数（**文件事实**，不是本次输出条数）。
@@ -382,6 +594,21 @@ pub struct HeaderJson<'a> {
     /// 图层（按文件顺序；`--layers` 时只含被选中的图层）
     pub layers: Vec<HeaderLayerJson<'a>>,
     pub counts: CountsJson,
+    /// 标注样式表（DIMSTYLE）；旧图没有表时也有内置 `Standard`。
+    ///
+    /// 协议加法：sidecar 的 header 行与 `read_drawing_json` 的整份 JSON 都带它，
+    /// 旧消费方忽略即可。
+    #[serde(rename = "dimStyles")]
+    pub dim_styles: Vec<DimStyleJson<'a>>,
+    /// 文字样式表（STYLE）。
+    #[serde(rename = "textStyles")]
+    pub text_styles: Vec<TextStyleJson<'a>>,
+    /// 当前标注样式名（`$DIMSTYLE`，缺失回退 `Standard`）。
+    #[serde(rename = "dimStyleCurrent")]
+    pub dim_style_current: &'a str,
+    /// 当前文字样式名（`$TEXTSTYLE`，缺失回退 `Standard`）。
+    #[serde(rename = "textStyleCurrent")]
+    pub text_style_current: &'a str,
 }
 
 /// 流式 warning 行（截断、未知图层名等）。
@@ -600,6 +827,13 @@ where
     let total_entities = doc.entities().count();
     summary.total_entities = total_entities;
     summary.layers = header_layers.len();
+    // 样式表（DIMSTYLE / STYLE）+ 当前样式：旧图没有表时也有内置 Standard。
+    let dim_styles = collect_dim_styles(doc);
+    let text_styles = collect_text_styles(doc);
+    let dim_names: Vec<&str> = dim_styles.iter().map(|style| style.name).collect();
+    let text_names: Vec<&str> = text_styles.iter().map(|style| style.name).collect();
+    let dim_style_current = resolve_current_name(&doc.header.current_dimstyle_name, &dim_names);
+    let text_style_current = resolve_current_name(&doc.header.current_text_style_name, &text_names);
     sink.header(HeaderJson {
         format: resolved,
         // 版本串由 acadrust 解析（AC1032 等）；Unknown 时不写字段
@@ -611,6 +845,10 @@ where
             blocks: block_defs.len(),
             xrefs: xref_blocks.len(),
         },
+        dim_styles,
+        text_styles,
+        dim_style_current,
+        text_style_current,
     })?;
 
     // header 之后再发图层名警告（协议：第一行必须是 header）。
@@ -1054,6 +1292,11 @@ struct DrawingBuilder<'a> {
     xrefs: Vec<XrefJson<'a>>,
     groups: Vec<GroupJson<'a>>,
     insunits: Option<i16>,
+    dim_styles: Vec<DimStyleJson<'a>>,
+    text_styles: Vec<TextStyleJson<'a>>,
+    /// 当前样式名借用自头部（解析结果生命周期 `'a`）。
+    dim_style_current: &'a str,
+    text_style_current: &'a str,
 }
 
 impl<'a> DrawingBuilder<'a> {
@@ -1068,6 +1311,10 @@ impl<'a> DrawingBuilder<'a> {
             xrefs: Vec::new(),
             groups: Vec::new(),
             insunits: None,
+            dim_styles: Vec::new(),
+            text_styles: Vec::new(),
+            dim_style_current: "Standard",
+            text_style_current: "Standard",
         }
     }
 
@@ -1084,6 +1331,10 @@ impl<'a> DrawingBuilder<'a> {
             layouts: self.layouts,
             xrefs: self.xrefs,
             groups: self.groups,
+            dim_styles: self.dim_styles,
+            text_styles: self.text_styles,
+            dim_style_current: self.dim_style_current,
+            text_style_current: self.text_style_current,
         }
     }
 }
@@ -1091,6 +1342,10 @@ impl<'a> DrawingBuilder<'a> {
 impl<'a> DrawingSink<'a> for DrawingBuilder<'a> {
     fn header(&mut self, header: HeaderJson<'a>) -> Result<(), String> {
         self.insunits = header.units;
+        self.dim_styles = header.dim_styles;
+        self.text_styles = header.text_styles;
+        self.dim_style_current = header.dim_style_current;
+        self.text_style_current = header.text_style_current;
         for layer in header.layers {
             self.layers.push(layer.name);
             // 头部只给了颜色；能进 layerColors 的口径与 layer_color_entry 一致：
@@ -1247,6 +1502,16 @@ fn flatten(entity: &EntityType) -> EntityJson<'_> {
             layer: &text.common.layer,
             points: vec![text.insertion_point.x, text.insertion_point.y],
             text: Some(text.value.as_str()),
+            // 文字的高度/宽高比/倾斜/样式名都是文件里的真实数据：以前没读，
+            // 于是"改样式再存盘"会把文字自己的高度与字体丢掉。
+            text_height: (text.height > 0.0 && text.height.is_finite()).then_some(text.height),
+            width_factor: (text.width_factor.is_finite()
+                && (text.width_factor - 1.0).abs() > f64::EPSILON)
+                .then_some(text.width_factor),
+            oblique: (text.oblique_angle.is_finite() && text.oblique_angle != 0.0)
+                .then_some(text.oblique_angle),
+            rotation: (text.rotation.is_finite() && text.rotation != 0.0).then_some(text.rotation),
+            style: (!text.style.is_empty()).then_some(text.style.as_str()),
             ..EntityJson::default()
         },
         EntityType::Polyline2D(polyline) => polyline2d_json(polyline),
