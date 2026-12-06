@@ -9,11 +9,14 @@
 //! 支持的顶层字段见 `docs/dxf-flat-contract.md`；**未识别的图元 type 一律
 //! 报错**，绝不静默丢图元。
 
+use std::borrow::Cow;
+
 use acadrust::document::CadDocument;
 use acadrust::entities::{
-    Arc, AttachmentPointType, AttributeEntity, BoundaryEdge, BoundaryPath, Circle, Dimension,
-    DimensionAligned, DimensionLinear, EntityType, Face3D, Hatch, Insert, Line, LwPolyline,
-    LwVertex, Point, Polyline3D, PolylineEdge, Text, Vertex3DPolyline, Viewport,
+    Arc, AttachmentPoint, AttachmentPointType, AttributeEntity, BoundaryEdge, BoundaryPath, Circle,
+    Dimension, DimensionAligned, DimensionLinear, DrawingDirection, EntityType, Face3D, Hatch,
+    Insert, Line, LwPolyline, LwVertex, MText, Point, Polyline3D, PolylineEdge, Text,
+    TextHorizontalAlignment, TextVerticalAlignment, Vertex3DPolyline, Viewport,
 };
 use acadrust::io::dxf::DxfWriter;
 use acadrust::objects::{Group, ObjectType};
@@ -32,7 +35,9 @@ struct InAttribute<'a> {
 
 /// 写入用的图元（与读出的 `EntityJson` 对齐）。
 ///
-/// `kind` / `layer` / `text` 借用输入 JSON：解析时少 3 次分配/图元。
+/// `kind` / `layer` 借用输入 JSON：解析时少 2 次分配/图元。
+/// `text` 是 `Cow`：普通文字仍可零拷贝，含转义换行的 MTEXT 正文必须拥有
+/// 一份——借用的 `&str` 无法反序列化带 `\n` 的 JSON 字符串。
 /// 新增字段全部可选：旧的 JSON（只有 `points`）照样能写出。
 #[derive(Deserialize)]
 struct InEntity<'a> {
@@ -42,8 +47,8 @@ struct InEntity<'a> {
     layer: &'a str,
     #[serde(default)]
     points: Vec<f64>,
-    #[serde(default, borrow)]
-    text: Option<&'a str>,
+    #[serde(default)]
+    text: Option<Cow<'a, str>>,
     /// 文字高度（图纸单位；仅 `text`）。缺省 300：与历史写出行为一致。
     #[serde(default, rename = "textHeight")]
     text_height: Option<f64>,
@@ -53,6 +58,21 @@ struct InEntity<'a> {
     /// 文字倾斜角（弧度，仅 `text`）。缺省 0。
     #[serde(default)]
     oblique: Option<f64>,
+    /// 单行文字水平对齐（0–5）；缺省 0（左）。
+    #[serde(default)]
+    halign: Option<i16>,
+    /// 单行文字垂直对齐（0–3）；缺省 0（基线）。
+    #[serde(default)]
+    valign: Option<i16>,
+    /// 单行文字对齐点 `[x,y,z]`；缺省时非零对齐用插入点兜底。
+    #[serde(default, rename = "alignmentPoint")]
+    alignment_point: Option<[f64; 3]>,
+    /// MTEXT 行距因子；缺省 1。
+    #[serde(default, rename = "lineSpacing")]
+    line_spacing: Option<f64>,
+    /// MTEXT 绘制方向（1 / 3 / 5）；缺省 1（左→右）。
+    #[serde(default)]
+    direction: Option<i16>,
     /// 扁平 `[x,y,z,…]`；`line` / `point` / `polyline3d` / `face3d` / `insert` /
     /// `dimension` 用它保留真实 Z。
     #[serde(default)]
@@ -559,7 +579,7 @@ fn validate_style_references(document: &CadDocument, input: &InDrawing<'_>) -> R
         let exists = match entity.kind {
             "dimension" => document.dim_styles.get(name).is_some(),
             // 其余 kind 的 `style` 字段不参与 DXF 表引用（例如 line 没有样式）。
-            "text" => document.text_styles.get(name).is_some(),
+            "text" | "mtext" => document.text_styles.get(name).is_some(),
             _ => return Ok(()),
         };
         if exists {
@@ -1046,7 +1066,7 @@ fn build_entity(
             let mut text = Text::new();
             text.common.layer = layer;
             text.insertion_point = v3(p[0], p[1], 0.0);
-            text.value = entity.text.unwrap_or_default().to_string();
+            text.value = entity.text.as_deref().unwrap_or_default().to_string();
             // 高度/宽高比/倾斜/旋转/样式名都读回来了：不写回等于"改样式再存盘
             // 就把文字自身的排版丢掉"。缺省高度 300 与历史输出一致。
             text.height = match entity.text_height {
@@ -1060,7 +1080,52 @@ fn build_entity(
             };
             text.oblique_angle = entity.oblique.unwrap_or(0.0);
             text.style = entity.style.unwrap_or("Standard").to_string();
+            // 72/73 + 11/21/31：对齐方式与对齐点必须原样写回，否则"改字高再存盘"
+            // 会让原本居中的文字跳到插入点上。
+            text.horizontal_alignment = text_horizontal_alignment(entity.halign.unwrap_or(0));
+            text.vertical_alignment = text_vertical_alignment(entity.valign.unwrap_or(0));
+            // 只有非左/基线对齐才写 11/21/31：缺省对齐写它会让文件多出一个
+            // AutoCAD 本来不会写的组码（110 行 DXF 里这属于噪声，不是数据）。
+            let aligned = text.horizontal_alignment != TextHorizontalAlignment::Left
+                || text.vertical_alignment != TextVerticalAlignment::Baseline;
+            if aligned {
+                text.alignment_point = Some(
+                    entity
+                        .alignment_point
+                        .map(|point| v3(point[0], point[1], point[2]))
+                        // 非缺省对齐却没有对齐点：用插入点兜底（DXF 缺 11 组码时
+                        // AutoCAD 也按 10 组码解释，这里保持同一口径）。
+                        .unwrap_or(text.insertion_point),
+                );
+            }
             EntityType::Text(text)
+        }
+        "mtext" => {
+            need(2)?;
+            let mut mtext = MText::new();
+            mtext.common.layer = layer;
+            mtext.insertion_point = v3(p[0], p[1], point_z(entity, 0));
+            // 正文里的换行由 acadrust 写出时转成 `\P`（DXF 的段落标记）。
+            mtext.value = entity.text.as_deref().unwrap_or_default().to_string();
+            mtext.height = match entity.text_height {
+                Some(height) if height.is_finite() && height > 0.0 => height,
+                // 与 TEXT 的历史缺省一致：新建文字默认 300（图纸单位）。
+                _ => 300.0,
+            };
+            // 没有参考宽度 = 不自动换行（DXF 缺 41 组码的真实含义）。
+            mtext.rectangle_width = match entity.width {
+                Some(width) if width.is_finite() && width > 0.0 => width,
+                _ => 0.0,
+            };
+            mtext.rotation = entity.rotation.unwrap_or(0.0);
+            mtext.attachment_point = mtext_attachment_point(entity.attachment.unwrap_or(1));
+            mtext.style = entity.style.unwrap_or("Standard").to_string();
+            mtext.line_spacing_factor = match entity.line_spacing {
+                Some(factor) if factor.is_finite() && factor > 0.0 => factor,
+                _ => 1.0,
+            };
+            mtext.drawing_direction = mtext_drawing_direction(entity.direction.unwrap_or(1));
+            EntityType::MText(Box::new(mtext))
         }
         "insert" => {
             let block_name = entity.block_name.ok_or_else(|| {
@@ -1112,7 +1177,7 @@ fn build_entity(
         other => {
             return Err(format!(
                 "第 {index} 个图元的类型 {other:?} 不支持写出。
-                支持的图元：line/circle/arc/polyline/polyline3d/point/text/face3d/hatch/insert/dimension/viewport；
+                支持的图元：line/circle/arc/polyline/polyline3d/point/text/mtext/face3d/hatch/insert/dimension/viewport；
                 其余图元应显式排除，而不是静默丢弃。"
             ))
         }
@@ -1157,7 +1222,7 @@ fn build_dimension(entity: &InEntity<'_>, index: usize) -> Result<EntityType, St
     {
         let base = dimension.base_mut();
         base.common.layer = entity.layer.to_string();
-        base.text = entity.text.unwrap_or_default().to_string();
+        base.text = entity.text.as_deref().unwrap_or_default().to_string();
         base.style_name = entity.style.unwrap_or("Standard").to_string();
         if let Some(measurement) = entity.measurement {
             base.actual_measurement = measurement;
@@ -1186,5 +1251,51 @@ fn attachment_point(code: i16) -> AttachmentPointType {
         9 => AttachmentPointType::BottomRight,
         // 未知值按 AutoCAD 缺省（MiddleCenter），不静默改成别的语义
         _ => AttachmentPointType::MiddleCenter,
+    }
+}
+
+/// 文字水平对齐（缺省 / 未知值按左对齐：与 DXF 的 0 一致）。
+fn text_horizontal_alignment(code: i16) -> TextHorizontalAlignment {
+    match code {
+        1 => TextHorizontalAlignment::Center,
+        2 => TextHorizontalAlignment::Right,
+        3 => TextHorizontalAlignment::Aligned,
+        4 => TextHorizontalAlignment::Middle,
+        5 => TextHorizontalAlignment::Fit,
+        _ => TextHorizontalAlignment::Left,
+    }
+}
+
+/// 文字垂直对齐（缺省 / 未知值按基线：与 DXF 的 0 一致）。
+fn text_vertical_alignment(code: i16) -> TextVerticalAlignment {
+    match code {
+        1 => TextVerticalAlignment::Bottom,
+        2 => TextVerticalAlignment::Middle,
+        3 => TextVerticalAlignment::Top,
+        _ => TextVerticalAlignment::Baseline,
+    }
+}
+
+/// MTEXT 附着点（1–9；未知值按左上，与 DXF 缺省一致）。
+fn mtext_attachment_point(code: i16) -> AttachmentPoint {
+    match code {
+        2 => AttachmentPoint::TopCenter,
+        3 => AttachmentPoint::TopRight,
+        4 => AttachmentPoint::MiddleLeft,
+        5 => AttachmentPoint::MiddleCenter,
+        6 => AttachmentPoint::MiddleRight,
+        7 => AttachmentPoint::BottomLeft,
+        8 => AttachmentPoint::BottomCenter,
+        9 => AttachmentPoint::BottomRight,
+        _ => AttachmentPoint::TopLeft,
+    }
+}
+
+/// MTEXT 绘制方向（1 左→右 / 3 上→下 / 5 随样式）。
+fn mtext_drawing_direction(code: i16) -> DrawingDirection {
+    match code {
+        3 => DrawingDirection::TopToBottom,
+        5 => DrawingDirection::ByStyle,
+        _ => DrawingDirection::LeftToRight,
     }
 }

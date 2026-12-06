@@ -1,7 +1,7 @@
 # DXF / DWG → 扁平图元 JSON：字段契约
 
-> 状态：**P317 已落地**（块 / 布局与视口 / 外部参照 / 编组 / DIMENSION；
-> P6.2 / P6.3 的面导入 / 真实 Z / 闭合多段线保持不变）
+> 状态：**TEXT 对齐 / MTEXT 已落地**（P317 的块 / 布局与视口 / 外部参照 /
+> 编组 / DIMENSION，P6.2 / P6.3 的面导入 / 真实 Z / 闭合多段线保持不变）
 > 实现：`crates/draft-io/src/read.rs`（读）、`write.rs`（写）
 > 出口：`read_drawing(bytes, format) -> JSON`（wasm 签名不变）
 > 适用范围：`draft-io` 的 JSON 契约，也是 bio `ctx.draft` 的输入格式
@@ -60,7 +60,18 @@ acadrust 的实体类型不出现在契约里（见 bio ADR-0011：不暴露第�
 | `raw_type` | `string` | 原始 DXF 类型名（排查用；`other` 时尤其有用） |
 | `layer` | `string` | 图层名 |
 | `points` | `number[]?` | 扁平二维坐标，布局随 `kind`（见下表）；没有时为缺省 |
-| `text` | `string?` | 文字内容（仅 `text`） |
+| `text` | `string?` | 文字内容（`text` / `mtext`；`mtext` 的 `\P` 已转成换行） |
+| `textHeight` | `number?` | 文字高度（图纸单位；`text` / `mtext`） |
+| `widthFactor` | `number?` | 宽高比（`text`；`mtext` 上是文字样式的只读派生值） |
+| `oblique` | `number?` | 倾斜角（弧度；`text`） |
+| `rotation` | `number?` | 文字旋转角（弧度）；0 时不写 |
+| `halign` | `number?` | `text` 水平对齐（72）：0 左 / 1 中 / 2 右 / 3 对齐 / 4 中间 / 5 适应 |
+| `valign` | `number?` | `text` 垂直对齐（73）：0 基线 / 1 底 / 2 中 / 3 顶 |
+| `alignmentPoint` | `[x,y,z]?` | `text` 对齐点（11/21/31）；**没有对齐点时等于插入点** |
+| `attachment` | `number?` | `mtext` 附着点（71，1–9）/ `dimension` 文字附着点 |
+| `width` | `number?` | `mtext` 参考宽度（41，图纸单位）/ `viewport` 纸面宽 |
+| `lineSpacing` | `number?` | `mtext` 行距因子（44）；缺省 1 |
+| `direction` | `number?` | `mtext` 绘制方向（72）：1 左→右 / 3 上→下 / 5 随样式 |
 | `points3d` | `number[]?` | 扁平三维坐标 `[x0,y0,z0,…]` |
 | `elevation` | `number?` | OCS 平面的 Z |
 | `normal` | `[number, number, number]?` | 挤出方向；缺省 `(0,0,1)` 不写 |
@@ -78,7 +89,8 @@ acadrust 的实体类型不出现在契约里（见 bio ADR-0011：不暴露第�
 | `arc` | `ARC` | `[cx,cy,r,start,end]`（弧度） | `elevation`（圆心 z）、`normal`（非缺省时） |
 | `polyline` | `LWPOLYLINE` \| `POLYLINE` | 各顶点 `[x0,y0,x1,y1,…]` | `points3d`、`elevation`、`closed`、`bulges`（LWPOLYLINE） |
 | `point` | `POINT` | `[x,y]` | `points3d`（3 个分量） |
-| `text` | `TEXT` | `[x,y]`（插入点） | `text` |
+| `text` | `TEXT` | `[x,y]`（插入点） | `text`、`halign`、`valign`、`alignmentPoint`、`rotation`、`oblique`、`widthFactor`、`textHeight`、`style` |
+| `mtext` | `MTEXT` | `[x,y]`（插入点 / 附着点） | `text`（多行）、`textHeight`、`width`、`rotation`、`attachment`、`style`、`widthFactor`、`lineSpacing`、`direction` |
 | `polyline3d` | `POLYLINE`（3D 标志位） | 无 | `points3d`、`closed` |
 | `face3d` | `3DFACE` | 无 | `points3d`（3 或 4 个顶点，扁平 9 或 12 个分量） |
 | `hatch` | `HATCH` | 无 | `loops`、`arcApprox`（必要时） |
@@ -99,6 +111,54 @@ acadrust 的实体类型不出现在契约里（见 bio ADR-0011：不暴露第�
   真实 Z 图纸（结构构件、地形面）里逐点保留。
 * **退化 3DFACE**：少于 3 个不同角点时归 `other` + `skipped`，不造面。
 * **文字没有 `points3d`**：本次不扩展 TEXT 的 Z（见"遗留"）。
+* **MTEXT 的正文**：段落标记 `\P` 已转成换行（`\n`），空行保留；
+  格式码（`\f` / `\H` 等）不解析，按原样保留为可见字符——不猜格式。
+
+## TEXT 对齐 / MTEXT 多行
+
+### 为什么 `alignmentPoint` 总是给
+
+DXF 的 TEXT 只有在 72/73 非 0（或显式写了 11 组码）时才有对齐点。渲染方若
+每次自己判断"有没有 11 组码、没有就用 10 组码"，这段逻辑会在每个消费端
+复制一遍。读侧因此**统一填**：有 11 用 11，没有就填插入点。
+`points` 仍然是**插入点**（旧调用方口径不变），`alignmentPoint` 是新增的
+可选字段——旧调用方忽略即可。
+
+### 对齐码
+
+| 字段 | 值 | 含义 |
+|---|---|---|
+| `halign`（72） | 0 / 1 / 2 / 3 / 4 / 5 | 左 / 中 / 右 / 对齐 / 中间 / 适应 |
+| `valign`（73） | 0 / 1 / 2 / 3 | 基线 / 底 / 中 / 顶 |
+
+`halign = 4`（中间）在 AutoCAD 里同时表示"垂直居中"；渲染方应覆盖 `valign`。
+`halign = 3 / 5`（对齐 / 适应）用插入点与对齐点两点定义跨度：对齐调整字高、
+适应调整宽高比（客户端 `text-layout.js` 里实现）。
+
+### MTEXT
+
+- 正文：组码 1 / 3 由 acadrust 按出现顺序拼接；`\P`（段落标记）在读出时
+  转成 `\n`，写出时 acadrust 再把 `\n` 写回 `\P`。
+- 位置：`points` = 插入点（也就是附着点），与 TEXT 的 `points` 同构。
+- `width` 是**参考矩形宽度**：0 / 缺省 = 不自动换行。
+- `widthFactor` 是**文字样式的宽高比**（MTEXT 在 DXF 里没有逐图元的宽高比），
+  布局/渲染可直接用它；写出时忽略这个字段（样式表决定）。
+- `lineSpacing`（44）与 `direction`（72，1/3/5）可选；缺省 1 / 左→右。
+
+### 写出
+
+- TEXT：72/73 原样写回；只有非左/基线对齐才写 11/21/31（缺省对齐不写，
+  避免给文件塞 AutoCAD 不会写的组码）。
+- MTEXT：正文（含换行）、位置、字高、参考宽度、旋转（11 方向向量）、附着点、
+  行距、方向、样式名都写回；`widthFactor` 不写（来自样式）。
+- 图元的文字样式名必须在 `textStyles` 表里，否则**报错**（与 P317 的 DIMSTYLE
+  引用同一口径）；调用方应在写出前把悬空引用回退 `Standard` 并给 warning。
+
+### 测试
+
+* `crates/draft-io/tests/text_mtext.rs`：TEXT 9 种对齐组合、3/4/5 + 顶对齐、
+  无对齐点回退、MTEXT `\P` / 空行 / 中文 / 1+3 拼接、附着点 1–9、
+  TEXT+MTEXT 往返字段一致、悬空 MTEXT 样式报错。
 
 ## HATCH 边界：实现方式与限制
 
@@ -206,9 +266,10 @@ HATCH 不输出 `points`，只输出 `loops`——每个边界路径（含 islan
 
 * `crates/draft-io/tests/parse.rs`：原有六种 kind 的解析与 bbox。
 * `crates/draft-io/tests/roundtrip.rs`：原有往返契约。
-* `crates/draft-io/tests/extended.rs`：本次新增——闭合 LWPOLYLINE / elevation /
+* `crates/draft-io/tests/extended.rs`：闭合 LWPOLYLINE / elevation /
   bulge / 3DFACE / HATCH（含 island 与圆弧边界）/ `$INSUNITS` / 真实 Z /
   重多段线 2D-3D / 新 kind 往返。
+* `crates/draft-io/tests/text_mtext.rs`：TEXT 对齐 / MTEXT 多行（见上一节）。
 * `crates/draft-io/tests/fixtures/hatch-face3d.dxf`：同时被 node 冒烟复用
   （`scripts/wasm-smoke.mjs`）。
 
@@ -219,7 +280,7 @@ HATCH 不输出 `points`，只输出 `loops`——每个边界路径（含 islan
   只输出 OCS 坐标（圆/弧只额外输出 `normal`，由调用方决定是否变换）。
 * HATCH 的部分环丢弃不单独计数；样条边界只认拟合点。
 * 弧的弦离散步长固定 10°，未按图纸精度自适应。
-* `other` 里的 MTEXT / SPLINE / ELLIPSE 仍未展开（INSERT / 尺寸标注已在 P317 展开）。
+* `other` 里的 SPLINE / ELLIPSE 仍未展开（MTEXT 已在本次展开；INSERT / 尺寸标注已在 P317 展开）。
 
 ---
 
@@ -325,7 +386,7 @@ DXF 的 GROUP 用**句柄**（组码 340）指向实体，但句柄在每次写�
 | 项 | 行为 |
 |---|---|
 | DIMENSION 的 `radius` / `diameter` / `angular` / `ordinate` / `arc` / `largeRadial` | 读入归 `other`（`raw_type: "DIMENSION"`）并计入 `skipped`；写出报错 |
-| MTEXT / SPLINE / ELLIPSE / LEADER / 3D 实体等 | 读入 `other` + `skipped`；写出报错 |
+| SPLINE / ELLIPSE / LEADER / 3D 实体等 | 读入 `other` + `skipped`；写出报错 |
 | 块定义的**动态块**参数/可见性状态 | 不进入契约（匿名状态块按普通块保留几何） |
 | xref 的**多重插入** | 只保留第一个 INSERT 的变换 |
 | xref 的 **unloaded（卸载）标志** | DXF 的 BLOCK_RECORD 没有等价位（DWG 的 `is_loaded` 不在 DXF 里）；写出会忽略，读回恒为「加载」。卸载属于会话级状态 |

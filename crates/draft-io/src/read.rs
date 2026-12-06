@@ -12,6 +12,7 @@
 //! 真实尺寸标注（DIMENSION）都进入扁平契约。它们全部是**新增的可选顶层
 //! 字段或新 kind**，旧调用方忽略即可。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::io::Cursor;
@@ -19,8 +20,9 @@ use std::time::Instant;
 
 use acadrust::document::CadDocument;
 use acadrust::entities::{
-    AttributeEntity, BoundaryEdge, BoundaryPath, CircularArcEdge, Dimension, EllipticArcEdge,
-    EntityType, Face3D, Hatch, Insert, LwPolyline, Polyline, Polyline2D, Polyline3D, PolylineEdge,
+    AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, CircularArcEdge, Dimension,
+    DrawingDirection, EllipticArcEdge, EntityType, Face3D, Hatch, Insert, LwPolyline, MText,
+    Polyline, Polyline2D, Polyline3D, PolylineEdge, TextHorizontalAlignment, TextVerticalAlignment,
     Viewport,
 };
 use acadrust::io::dwg::DwgReader;
@@ -77,18 +79,43 @@ pub struct EntityJson<'a> {
     /// 这个布局是既有契约，**不再改动**；三维信息走 [`Self::points3d`]。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     points: Vec<f64>,
-    /// 文字内容（`text` 的文字、`dimension` 的文字覆盖）
+    /// 文字内容（`text` 的文字、`mtext` 的纯文本、`dimension` 的文字覆盖）。
+    ///
+    /// MTEXT 的段落标记 `\P` 在这里已转成换行（`\n`）；写出时 acadrust 会
+    /// 把换行重新写回 `\P`。用 `Cow` 是因为只有 MTEXT 需要一次转换分配，
+    /// 其余图元仍然直接借用解析结果（不为每个图元克隆字符串）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<&'a str>,
-    /// 文字高度（图纸单位）：仅 `text`（DXF 组码 40）。缺省时由渲染方决定。
+    text: Option<Cow<'a, str>>,
+    /// 文字高度（图纸单位）：`text` / `mtext`（DXF 组码 40）。缺省时由渲染方决定。
     #[serde(rename = "textHeight", skip_serializing_if = "Option::is_none")]
     text_height: Option<f64>,
     /// 文字宽高比：仅 `text`（DXF 组码 41）。1 时不写。
+    ///
+    /// MTEXT 没有自己的宽高比（DXF 里组码 41 是参考宽度）：它的宽高比来自
+    /// 文字样式，所以在 MTEXT 上这里填**样式的宽高比**（只读派生值）。
     #[serde(rename = "widthFactor", skip_serializing_if = "Option::is_none")]
     width_factor: Option<f64>,
     /// 文字倾斜角（弧度）：仅 `text`（DXF 组码 50 以度存储）。0 时不写。
     #[serde(skip_serializing_if = "Option::is_none")]
     oblique: Option<f64>,
+    /// 单行文字的水平对齐（DXF 组码 72）：0 左 / 1 中 / 2 右 / 3 对齐 / 4 中间 / 5 适应。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    halign: Option<i16>,
+    /// 单行文字的垂直对齐（DXF 组码 73）：0 基线 / 1 底 / 2 中 / 3 顶。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valign: Option<i16>,
+    /// `text` 的对齐点（DXF 组码 11/21/31，WCS）。
+    ///
+    /// **没有对齐点时等于插入点**：渲染方可以无条件用它当锚点，不必再判断
+    /// "有没有 11 组码"。插入点仍然在 `points` 里（旧调用方口径不变）。
+    #[serde(rename = "alignmentPoint", skip_serializing_if = "Option::is_none")]
+    alignment_point: Option<[f64; 3]>,
+    /// MTEXT 的行距因子（DXF 组码 44）。缺省 1（单倍行距）。
+    #[serde(rename = "lineSpacing", skip_serializing_if = "Option::is_none")]
+    line_spacing: Option<f64>,
+    /// MTEXT 的绘制方向（DXF 组码 72）：1 左→右 / 3 上→下 / 5 随样式。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direction: Option<i16>,
     /// 扁平三维坐标 `[x0,y0,z0,x1,y1,z1,…]`。
     ///
     /// 仅 `line` / `point` / `polyline` / `polyline3d` / `face3d` / `insert` /
@@ -144,13 +171,15 @@ pub struct EntityJson<'a> {
     /// 空字符串不写：调用方按 `Standard` 处理（旧图没有样式表时也走这条路）。
     #[serde(skip_serializing_if = "Option::is_none")]
     style: Option<&'a str>,
-    /// `dimension` 的文字附着点（1–9）。
+    /// `dimension` / `mtext` 的附着点（1–9）。
     #[serde(skip_serializing_if = "Option::is_none")]
     attachment: Option<i16>,
     /// `dimension` 的文字旋转角（弧度）。0 时不写。
     #[serde(rename = "textRotation", skip_serializing_if = "Option::is_none")]
     text_rotation: Option<f64>,
-    /// `viewport` 的纸面宽 / 高。
+    /// `viewport` 的纸面宽度 / `mtext` 的参考宽度（图纸单位）。
+    ///
+    /// 同一个名字两种语义按 `kind` 区分——都是"这个图元的宽度"，不另造字段。
     #[serde(rename = "width", skip_serializing_if = "Option::is_none")]
     width: Option<f64>,
     #[serde(rename = "height", skip_serializing_if = "Option::is_none")]
@@ -832,6 +861,11 @@ where
     let text_styles = collect_text_styles(doc);
     let dim_names: Vec<&str> = dim_styles.iter().map(|style| style.name).collect();
     let text_names: Vec<&str> = text_styles.iter().map(|style| style.name).collect();
+    // MTEXT 的宽高比来自文字样式：先建一张小表，压平时顺手带上。
+    let text_width_factors: HashMap<String, f64> = text_styles
+        .iter()
+        .map(|style| (style.name.to_ascii_lowercase(), style.width_factor))
+        .collect();
     let dim_style_current = resolve_current_name(&doc.header.current_dimstyle_name, &dim_names);
     let text_style_current = resolve_current_name(&doc.header.current_text_style_name, &text_names);
     sink.header(HeaderJson {
@@ -953,7 +987,7 @@ where
         if block_entity_handles.contains(&handle) {
             continue;
         }
-        let mut flat = flatten(entity);
+        let mut flat = flatten(entity, &text_width_factors);
         // 外部参照的 INSERT 由 `xrefs` 表达（含插入变换），不再重复出现在图元里。
         if flat.kind == "insert"
             && flat
@@ -1009,7 +1043,7 @@ where
             if seen.contains(&handle) || block_entity_handles.contains(&handle) {
                 continue;
             }
-            let mut flat = flatten(entity);
+            let mut flat = flatten(entity, &text_width_factors);
             if flat.kind == "insert"
                 && flat
                     .block_name
@@ -1109,7 +1143,7 @@ where
                 let Some(entity) = doc.get_entity(*handle) else {
                     continue;
                 };
-                let mut flat = flatten(entity);
+                let mut flat = flatten(entity, &text_width_factors);
                 if let Some(filter) = layer_filter {
                     if !filter.contains(flat.layer) {
                         continue;
@@ -1446,7 +1480,13 @@ impl BBox2 {
 /// 新增 Z / 闭合 / bulge / HATCH 边界等一律是可选字段或新 kind。
 /// 实在无法表示的实体仍归为 `other` 并保留原始类型名——如实报告"没处理"，
 /// 而不是假装读到了。
-fn flatten(entity: &EntityType) -> EntityJson<'_> {
+///
+/// `text_width_factors` 是样式名（小写）→ 宽高比：MTEXT 没有自己的宽高比，
+/// 渲染要用文字样式的那一个，读侧顺手带上，客户端就不必再查一遍表。
+fn flatten<'a>(
+    entity: &'a EntityType,
+    text_width_factors: &HashMap<String, f64>,
+) -> EntityJson<'a> {
     match entity {
         EntityType::Line(line) => EntityJson {
             kind: "line",
@@ -1496,24 +1536,36 @@ fn flatten(entity: &EntityType) -> EntityJson<'_> {
             ..EntityJson::default()
         },
         EntityType::LwPolyline(polyline) => lwpolyline_json(polyline),
-        EntityType::Text(text) => EntityJson {
-            kind: "text",
-            raw_type: "TEXT",
-            layer: &text.common.layer,
-            points: vec![text.insertion_point.x, text.insertion_point.y],
-            text: Some(text.value.as_str()),
-            // 文字的高度/宽高比/倾斜/样式名都是文件里的真实数据：以前没读，
-            // 于是"改样式再存盘"会把文字自己的高度与字体丢掉。
-            text_height: (text.height > 0.0 && text.height.is_finite()).then_some(text.height),
-            width_factor: (text.width_factor.is_finite()
-                && (text.width_factor - 1.0).abs() > f64::EPSILON)
-                .then_some(text.width_factor),
-            oblique: (text.oblique_angle.is_finite() && text.oblique_angle != 0.0)
-                .then_some(text.oblique_angle),
-            rotation: (text.rotation.is_finite() && text.rotation != 0.0).then_some(text.rotation),
-            style: (!text.style.is_empty()).then_some(text.style.as_str()),
-            ..EntityJson::default()
-        },
+        EntityType::Text(text) => {
+            // 有 11 组码用 11，没有就退回插入点：下游可以无条件把
+            // `alignmentPoint` 当锚点，不必重复"有没有对齐点"的判断。
+            let alignment = text.alignment_point.unwrap_or(text.insertion_point);
+            EntityJson {
+                kind: "text",
+                raw_type: "TEXT",
+                layer: &text.common.layer,
+                points: vec![text.insertion_point.x, text.insertion_point.y],
+                text: Some(Cow::Borrowed(text.value.as_str())),
+                // 文字的高度/宽高比/倾斜/样式名都是文件里的真实数据：以前没读，
+                // 于是"改样式再存盘"会把文字自己的高度与字体丢掉。
+                text_height: (text.height > 0.0 && text.height.is_finite()).then_some(text.height),
+                width_factor: (text.width_factor.is_finite()
+                    && (text.width_factor - 1.0).abs() > f64::EPSILON)
+                    .then_some(text.width_factor),
+                oblique: (text.oblique_angle.is_finite() && text.oblique_angle != 0.0)
+                    .then_some(text.oblique_angle),
+                rotation: (text.rotation.is_finite() && text.rotation != 0.0)
+                    .then_some(text.rotation),
+                style: (!text.style.is_empty()).then_some(text.style.as_str()),
+                // 72/73 + 11/21/31：实际对齐方式与对齐点。缺了它们，渲染方只能
+                // 把所有文字按"左/基线"画在插入点上，中文图纸的对齐会整体偏。
+                halign: Some(text_horizontal_code(text.horizontal_alignment)),
+                valign: Some(text_vertical_code(text.vertical_alignment)),
+                alignment_point: Some([alignment.x, alignment.y, alignment.z]),
+                ..EntityJson::default()
+            }
+        }
+        EntityType::MText(mtext) => mtext_json(mtext, text_width_factors),
         EntityType::Polyline2D(polyline) => polyline2d_json(polyline),
         EntityType::Polyline3D(polyline) => polyline3d_json(polyline),
         // 旧式 POLYLINE（DWG 或旧版本里没有细分到 2D/3D 变体时）按 3D 标志分流。
@@ -1596,7 +1648,7 @@ fn dimension_json(dimension: &Dimension) -> EntityJson<'_> {
                 linear.second_point,
                 linear.definition_point,
             )),
-            text: (!base.text.is_empty()).then_some(base.text.as_str()),
+            text: (!base.text.is_empty()).then_some(Cow::Borrowed(base.text.as_str())),
             rotation: rot(&linear.rotation),
             ..dimension_base_json(base, "linear")
         },
@@ -1609,7 +1661,7 @@ fn dimension_json(dimension: &Dimension) -> EntityJson<'_> {
                 aligned.second_point,
                 aligned.definition_point,
             )),
-            text: (!base.text.is_empty()).then_some(base.text.as_str()),
+            text: (!base.text.is_empty()).then_some(Cow::Borrowed(base.text.as_str())),
             ..dimension_base_json(base, "aligned")
         },
         // 其它子类型（半径/直径/角度/坐标/弧长）暂不进入契约：
@@ -1676,6 +1728,108 @@ fn attachment_code(attachment: acadrust::entities::AttachmentPointType) -> i16 {
 /// 这里给 `dimension` 的 `rotation` 一个不会与 `..Default` 打架的构造入口。
 fn rot(rotation: &f64) -> Option<f64> {
     (*rotation != 0.0).then_some(*rotation)
+}
+
+/// MTEXT → 扁平图元（新 kind `mtext`）。
+///
+/// 以前 MTEXT 落进 `other`：多行文字在客户端根本不显示，保存一张图纸后
+/// 注释会整块消失。这里把它展开成与 `text` 同构的单条图元——
+/// 位置仍在 `points`（插入点/附着点），文本是**纯文本**：
+/// 段落标记 `\P` 已换成换行，客户端按行排版即可。
+fn mtext_json<'a>(mtext: &'a MText, text_width_factors: &HashMap<String, f64>) -> EntityJson<'a> {
+    EntityJson {
+        kind: "mtext",
+        raw_type: "MTEXT",
+        layer: &mtext.common.layer,
+        points: vec![mtext.insertion_point.x, mtext.insertion_point.y],
+        text: Some(Cow::Owned(mtext_plain_text(&mtext.value))),
+        // 高度/参考宽度/旋转/附着/行距/方向都是排版必需的事实，不能省。
+        text_height: (mtext.height > 0.0 && mtext.height.is_finite()).then_some(mtext.height),
+        width: (mtext.rectangle_width > 0.0 && mtext.rectangle_width.is_finite())
+            .then_some(mtext.rectangle_width),
+        rotation: (mtext.rotation.is_finite() && mtext.rotation != 0.0).then_some(mtext.rotation),
+        attachment: Some(mtext_attachment_code(mtext.attachment_point)),
+        style: (!mtext.style.is_empty()).then_some(mtext.style.as_str()),
+        line_spacing: (mtext.line_spacing_factor.is_finite()
+            && (mtext.line_spacing_factor - 1.0).abs() > f64::EPSILON)
+            .then_some(mtext.line_spacing_factor),
+        direction: Some(drawing_direction_code(mtext.drawing_direction)),
+        // MTEXT 的宽高比来自文字样式（DXF 没有逐图元的宽高比）。
+        width_factor: style_width_factor(mtext.style.as_str(), text_width_factors),
+        ..EntityJson::default()
+    }
+}
+
+/// 文字样式的宽高比；缺样式 / 等于 1 / 非法时返回 `None`（不写字段）。
+fn style_width_factor(name: &str, factors: &HashMap<String, f64>) -> Option<f64> {
+    let factor = *factors.get(&name.to_ascii_lowercase())?;
+    (factor > 0.0 && factor.is_finite() && (factor - 1.0).abs() > f64::EPSILON).then_some(factor)
+}
+
+/// MTEXT 的段落标记 `\P`（以及小写 `\p`）→ 换行。
+///
+/// 只转段落标记，不解析 `\f` / `\H` 等格式码：把控制码当正文显示是错的，
+/// 但"猜格式"更错——这里只保证"能看到换行/空行"，格式留给后续版本。
+fn mtext_plain_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if matches!(chars.peek(), Some('P') | Some('p')) {
+                chars.next();
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// MTEXT 附着点（1–9）。
+fn mtext_attachment_code(attachment: AttachmentPoint) -> i16 {
+    match attachment {
+        AttachmentPoint::TopLeft => 1,
+        AttachmentPoint::TopCenter => 2,
+        AttachmentPoint::TopRight => 3,
+        AttachmentPoint::MiddleLeft => 4,
+        AttachmentPoint::MiddleCenter => 5,
+        AttachmentPoint::MiddleRight => 6,
+        AttachmentPoint::BottomLeft => 7,
+        AttachmentPoint::BottomCenter => 8,
+        AttachmentPoint::BottomRight => 9,
+    }
+}
+
+/// MTEXT 绘制方向（DXF 组码 72）。
+fn drawing_direction_code(direction: DrawingDirection) -> i16 {
+    match direction {
+        DrawingDirection::LeftToRight => 1,
+        DrawingDirection::TopToBottom => 3,
+        DrawingDirection::ByStyle => 5,
+    }
+}
+
+/// TEXT 水平对齐（DXF 组码 72）。
+fn text_horizontal_code(alignment: TextHorizontalAlignment) -> i16 {
+    match alignment {
+        TextHorizontalAlignment::Left => 0,
+        TextHorizontalAlignment::Center => 1,
+        TextHorizontalAlignment::Right => 2,
+        TextHorizontalAlignment::Aligned => 3,
+        TextHorizontalAlignment::Middle => 4,
+        TextHorizontalAlignment::Fit => 5,
+    }
+}
+
+/// TEXT 垂直对齐（DXF 组码 73）。
+fn text_vertical_code(alignment: TextVerticalAlignment) -> i16 {
+    match alignment {
+        TextVerticalAlignment::Baseline => 0,
+        TextVerticalAlignment::Bottom => 1,
+        TextVerticalAlignment::Middle => 2,
+        TextVerticalAlignment::Top => 3,
+    }
 }
 
 fn lwpolyline_json(polyline: &LwPolyline) -> EntityJson<'_> {
@@ -2052,6 +2206,7 @@ fn layer_of(entity: &EntityType) -> &str {
         EntityType::Point(e) => &e.common.layer,
         EntityType::LwPolyline(e) => &e.common.layer,
         EntityType::Text(e) => &e.common.layer,
+        EntityType::MText(e) => &e.common.layer,
         EntityType::Hatch(e) => &e.common.layer,
         EntityType::Face3D(e) => &e.common.layer,
         EntityType::Polyline(e) => &e.common.layer,
