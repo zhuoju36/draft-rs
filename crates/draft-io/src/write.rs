@@ -976,7 +976,7 @@ fn build_entity(
             EntityType::LwPolyline(polyline)
         }
         "polyline3d" => {
-            if entity.points3d.len() < 6 || !entity.points3d.len().is_multiple_of(3) {
+            if entity.points3d.len() < 6 || entity.points3d.len() % 3 != 0 {
                 return Err(format!(
                     "第 {index} 个图元（polyline3d）坐标不足：需要至少 6 个分量（两个三维点）"
                 ));

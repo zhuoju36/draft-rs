@@ -2,6 +2,7 @@
 name = "draft-sidecar"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "DWG/DXF 原生 sidecar：流式 NDJSON（供 bio 桌面端解析大图纸）"
 

@@ -1130,10 +1130,9 @@ where
     if block_mode == BlockMode::All && !truncated {
         'blocks: for record in &block_defs {
             // `--block-names`：只输出指定块定义（大小写不敏感）。
-            let selected = options
-                .block_names
-                .as_ref()
-                .is_none_or(|names| block_name_selected(names, record.name.as_str()));
+            let selected = options.block_names.as_ref().map_or(true, |names| {
+                block_name_selected(names, record.name.as_str())
+            });
             if !selected {
                 continue;
             }

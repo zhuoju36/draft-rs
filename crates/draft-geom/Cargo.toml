@@ -2,6 +2,7 @@
 name = "draft-geom"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "图纸几何：批量求交与按点切分（供 bio 的 ctx.cad 消费）"
 
