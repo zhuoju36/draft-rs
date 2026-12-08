@@ -101,7 +101,7 @@ const pkgJson = {
   name: '@building-in-one/draft-wasm',
   version,
   description: 'Prebuilt WebAssembly 2D DXF/DWG I/O and geometry kernels (draft-rs) for BiO',
-  license: 'MIT OR Apache-2.0',
+  license: 'MIT',
   publishConfig: {
     access: 'public',
   },

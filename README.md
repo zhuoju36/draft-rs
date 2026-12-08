@@ -1,11 +1,11 @@
 # draft-rs
 
-[![license](https://img.shields.io/badge/license-MIT-blue)]()
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![coverage](https://img.shields.io/badge/coverage-89.5%25-yellowgreen)](docs/coverage.md)
-[![tests](https://img.shields.io/badge/tests-66%20passing-brightgreen)]()
+[![tests](https://img.shields.io/badge/tests-66%20passing-brightgreen)](#测试)
 
 **图纸内核**：DXF / DWG ↔ 扁平图元，以及图元上的**批量几何运算**，
-供 [bio](../bio) 的 `ctx.draft` / `ctx.cad` 消费。
+供 [BiO](https://github.com/zhuoju36/bio) 的 `ctx.draft` / `ctx.cad` 消费。
 
 ## 定位
 
@@ -40,7 +40,7 @@ DXF / DWG ──draft-sidecar（原生，acadrust 0.6.9）──▶ NDJSON 流 �
 | 组件 | 许可 | 说明 |
 |---|---|---|
 | `acadrust` | **MPL-2.0** | 纯 Rust DXF/DWG 读写，文件级 copyleft，不传染平台 |
-| 本仓库 | MIT OR Apache-2.0 | |
+| 本仓库 | **MIT**（见 [LICENSE](LICENSE)） | |
 
 > ⚠️ **不要换成 GNU LibreDWG**（GPL-3.0）——会让整个平台被迫 GPL，
 > 闭源专业插件将无处可去（见 bio 的 ADR-0004）。
