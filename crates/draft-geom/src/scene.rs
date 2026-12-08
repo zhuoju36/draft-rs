@@ -72,11 +72,29 @@ impl Scenes {
         handle
     }
 
+    /// 只读取场景；句柄不存在时报「可能已被释放」。
+    ///
+    /// 生产路径的 `scene_*` 入口都是写操作、走 [`Scenes::get_mut`]；只读用途
+    /// 目前只有测试侧的 [`entity_count`]，所以这里与它一起 `#[cfg(test)]`。
+    /// 两个访问器共用 [`handle_missing`]，不要在调用点内联错误消息。
+    #[cfg(test)]
     fn get(&self, handle: u32) -> Result<&Vec<EntityIn>, String> {
         self.scenes
             .get(&handle)
-            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))
+            .ok_or_else(|| handle_missing(handle))
     }
+
+    /// 可变版本（场景操作要写回结果）。
+    fn get_mut(&mut self, handle: u32) -> Result<&mut Vec<EntityIn>, String> {
+        self.scenes
+            .get_mut(&handle)
+            .ok_or_else(|| handle_missing(handle))
+    }
+}
+
+/// 句柄不存在时的统一错误消息。
+fn handle_missing(handle: u32) -> String {
+    format!("场景句柄 {handle} 不存在（可能已被释放）")
 }
 
 thread_local! {
@@ -98,10 +116,7 @@ pub fn drop(handle: u32) -> bool {
 pub fn break_at_intersections(handle: u32) -> Result<Vec<u8>, String> {
     SCENES.with(|scenes| {
         let mut scenes = scenes.borrow_mut();
-        let entities = scenes
-            .scenes
-            .get_mut(&handle)
-            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))?;
+        let entities = scenes.get_mut(handle)?;
         let mut output = break_entities(entities);
         apply_and_assign(entities, &mut output.splits);
         Ok(encode_break(&output))
@@ -116,10 +131,7 @@ pub fn trim_outer(
 ) -> Result<Vec<u8>, String> {
     SCENES.with(|scenes| {
         let mut scenes = scenes.borrow_mut();
-        let entities = scenes
-            .scenes
-            .get_mut(&handle)
-            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))?;
+        let entities = scenes.get_mut(handle)?;
         let mut output = {
             let (targets, skipped) = prepare_selected(entities, target_ids);
             let (boundaries, _) = prepare_selected(entities, boundary_ids);
@@ -138,10 +150,7 @@ pub fn extend_ends(
 ) -> Result<Vec<u8>, String> {
     SCENES.with(|scenes| {
         let mut scenes = scenes.borrow_mut();
-        let entities = scenes
-            .scenes
-            .get_mut(&handle)
-            .ok_or_else(|| format!("场景句柄 {handle} 不存在（可能已被释放）"))?;
+        let entities = scenes.get_mut(handle)?;
         let mut output = {
             let (targets, skipped) = prepare_selected(entities, target_ids);
             let (boundaries, _) = prepare_selected(entities, boundary_ids);
@@ -152,14 +161,16 @@ pub fn extend_ends(
     })
 }
 
-/// 场景里的图元数量（诊断与测试用）。
+/// 场景里的图元数量（**仅测试用**：`mod scene` 私有且未从 `lib.rs` 导出，
+/// 生产构建里不可达。加 `#[cfg(test)]` 让「只给单测用」这件事显式化）。
+#[cfg(test)]
 pub fn entity_count(handle: u32) -> Option<usize> {
     SCENES.with(|scenes| {
         scenes
             .borrow()
-            .scenes
-            .get(&handle)
+            .get(handle)
             .map(|entities| entities.len())
+            .ok()
     })
 }
 
@@ -234,9 +245,24 @@ mod tests {
     fn scene_trim_and_extend_by_ids() {
         // 修剪：目标线两端各被一条边界切开
         let trim_scene = vec![
-            EntityIn { id: 1, kind: "line".to_string(), layer: "梁".to_string(), points: vec![0.0, 0.0, 10.0, 0.0] },
-            EntityIn { id: 2, kind: "line".to_string(), layer: "梁".to_string(), points: vec![2.0, -5.0, 2.0, 5.0] },
-            EntityIn { id: 3, kind: "line".to_string(), layer: "梁".to_string(), points: vec![8.0, -5.0, 8.0, 5.0] },
+            EntityIn {
+                id: 1,
+                kind: "line".to_string(),
+                layer: "梁".to_string(),
+                points: vec![0.0, 0.0, 10.0, 0.0],
+            },
+            EntityIn {
+                id: 2,
+                kind: "line".to_string(),
+                layer: "梁".to_string(),
+                points: vec![2.0, -5.0, 2.0, 5.0],
+            },
+            EntityIn {
+                id: 3,
+                kind: "line".to_string(),
+                layer: "梁".to_string(),
+                points: vec![8.0, -5.0, 8.0, 5.0],
+            },
         ];
         let handle = create(&encode_entities(&trim_scene)).unwrap();
         let trimmed = trim_outer(handle, &[1], &[2, 3]).unwrap();
@@ -247,15 +273,33 @@ mod tests {
 
         // 延伸：目标线两端都在两条边界之间
         let extend_scene = vec![
-            EntityIn { id: 1, kind: "line".to_string(), layer: "梁".to_string(), points: vec![3.0, 0.0, 7.0, 0.0] },
-            EntityIn { id: 2, kind: "line".to_string(), layer: "梁".to_string(), points: vec![0.0, -5.0, 0.0, 5.0] },
-            EntityIn { id: 3, kind: "line".to_string(), layer: "梁".to_string(), points: vec![10.0, -5.0, 10.0, 5.0] },
+            EntityIn {
+                id: 1,
+                kind: "line".to_string(),
+                layer: "梁".to_string(),
+                points: vec![3.0, 0.0, 7.0, 0.0],
+            },
+            EntityIn {
+                id: 2,
+                kind: "line".to_string(),
+                layer: "梁".to_string(),
+                points: vec![0.0, -5.0, 0.0, 5.0],
+            },
+            EntityIn {
+                id: 3,
+                kind: "line".to_string(),
+                layer: "梁".to_string(),
+                points: vec![10.0, -5.0, 10.0, 5.0],
+            },
         ];
         let handle = create(&encode_entities(&extend_scene)).unwrap();
         let extended = extend_ends(handle, &[1], &[2, 3]).unwrap();
         let decoded = crate::parcel::decode_splits(&extended).unwrap();
         assert_eq!(decoded.splits.len(), 1);
-        assert_eq!(decoded.splits[0].pieces[0].points, vec![0.0, 0.0, 10.0, 0.0]);
+        assert_eq!(
+            decoded.splits[0].pieces[0].points,
+            vec![0.0, 0.0, 10.0, 0.0]
+        );
         assert!(drop(handle));
     }
 
