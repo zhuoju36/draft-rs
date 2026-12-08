@@ -5,7 +5,7 @@ members = ["crates/draft-io", "crates/draft-geom", "crates/draft-sidecar"]
 [workspace.package]
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
