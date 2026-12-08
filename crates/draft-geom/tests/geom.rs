@@ -6,7 +6,10 @@
 use serde_json::{json, Value};
 
 /// 调批量求交，返回 `(points, tested_pairs, skipped)`。
-fn intersect(entities: Value) -> (Vec<(f64, f64, u32, u32)>, usize, usize) {
+/// `intersect` 的返回值：交点 `(x, y, 图元 a, 图元 b)`、跳过数、图元数。
+type IntersectResult = (Vec<(f64, f64, u32, u32)>, usize, usize);
+
+fn intersect(entities: Value) -> IntersectResult {
     let input = json!({ "entities": entities }).to_string();
     let output = draft_geom::intersections_json(&input).expect("求交应成功");
     let value: Value = serde_json::from_str(&output).expect("应产出合法 JSON");
@@ -88,33 +91,51 @@ fn near(a: f64, b: f64) -> bool {
 
 #[test]
 fn line_line_cross() {
-    let (points, _, _) = intersect(json!([line(1, [0.0, 0.0, 10.0, 10.0]), line(2, [0.0, 10.0, 10.0, 0.0])]));
+    let (points, _, _) = intersect(json!([
+        line(1, [0.0, 0.0, 10.0, 10.0]),
+        line(2, [0.0, 10.0, 10.0, 0.0])
+    ]));
     assert_eq!(points.len(), 1);
     let (x, y, a, b) = points[0];
-    assert!(near(x, 5.0) && near(y, 5.0), "交点应是 (5,5)，实际 ({x},{y})");
+    assert!(
+        near(x, 5.0) && near(y, 5.0),
+        "交点应是 (5,5)，实际 ({x},{y})"
+    );
     assert_eq!((a, b), (1, 2));
 }
 
 #[test]
 fn line_line_parallel_and_collinear() {
     // 平行（斜线，包围盒相交 → 会走到精确判定，但平行无交点）
-    let (points, tested, _) = intersect(json!([line(1, [0.0, 0.0, 10.0, 10.0]), line(2, [0.0, 1.0, 10.0, 11.0])]));
+    let (points, tested, _) = intersect(json!([
+        line(1, [0.0, 0.0, 10.0, 10.0]),
+        line(2, [0.0, 1.0, 10.0, 11.0])
+    ]));
     assert!(points.is_empty(), "平行线无交点");
     assert_eq!(tested, 1, "包围盒相交，做了精确判定");
 
     // 共线首尾相接：1 个交点
-    let (points, _, _) = intersect(json!([line(1, [0.0, 0.0, 10.0, 0.0]), line(2, [10.0, 0.0, 20.0, 0.0])]));
+    let (points, _, _) = intersect(json!([
+        line(1, [0.0, 0.0, 10.0, 0.0]),
+        line(2, [10.0, 0.0, 20.0, 0.0])
+    ]));
     assert_eq!(points.len(), 1);
     assert!(near(points[0].0, 10.0));
 
     // 共线重叠：无穷多交点，不报
-    let (points, _, _) = intersect(json!([line(1, [0.0, 0.0, 10.0, 0.0]), line(2, [5.0, 0.0, 15.0, 0.0])]));
+    let (points, _, _) = intersect(json!([
+        line(1, [0.0, 0.0, 10.0, 0.0]),
+        line(2, [5.0, 0.0, 15.0, 0.0])
+    ]));
     assert!(points.is_empty(), "重叠段不该给出唯一交点");
 }
 
 #[test]
 fn line_circle_two_points() {
-    let (points, _, _) = intersect(json!([line(1, [-5.0, 0.0, 5.0, 0.0]), circle(2, 0.0, 0.0, 2.0)]));
+    let (points, _, _) = intersect(json!([
+        line(1, [-5.0, 0.0, 5.0, 0.0]),
+        circle(2, 0.0, 0.0, 2.0)
+    ]));
     assert_eq!(points.len(), 2);
     let xs: Vec<f64> = points.iter().map(|point| point.0).collect();
     assert!(xs.iter().any(|x| near(*x, -2.0)) && xs.iter().any(|x| near(*x, 2.0)));
@@ -171,8 +192,10 @@ fn output_is_deterministic() {
         line(1, [0.0, 10.0, 10.0, 0.0]),
         line(2, [-5.0, 5.0, 5.0, 5.0]),
     ]);
-    let first = draft_geom::intersections_json(&json!({ "entities": entities }).to_string()).unwrap();
-    let second = draft_geom::intersections_json(&json!({ "entities": entities }).to_string()).unwrap();
+    let first =
+        draft_geom::intersections_json(&json!({ "entities": entities }).to_string()).unwrap();
+    let second =
+        draft_geom::intersections_json(&json!({ "entities": entities }).to_string()).unwrap();
     assert_eq!(first, second, "同样的输入必须给出同样的顺序");
 }
 
@@ -192,7 +215,10 @@ fn split_line_at_middle() {
 #[test]
 fn split_line_at_two_points_keeps_material() {
     // 批量切分**不删材料**：两点之间那段保留
-    let splits = split(json!([line(1, [0.0, 0.0, 10.0, 0.0])]), vec![(3.0, 0.0), (7.0, 0.0)]);
+    let splits = split(
+        json!([line(1, [0.0, 0.0, 10.0, 0.0])]),
+        vec![(3.0, 0.0), (7.0, 0.0)],
+    );
     let pieces = &splits[0].1;
     assert_eq!(pieces.len(), 3);
     assert_eq!(pieces[1], vec![3.0, 0.0, 7.0, 0.0], "中间段必须保留");
@@ -201,7 +227,10 @@ fn split_line_at_two_points_keeps_material() {
 #[test]
 fn split_line_ignores_endpoints_and_far_points() {
     // 端点不切；不在线段上的点不切；tolerance 之外不切
-    let splits = split(json!([line(1, [0.0, 0.0, 10.0, 0.0])]), vec![(0.0, 0.0), (5.0, 3.0)]);
+    let splits = split(
+        json!([line(1, [0.0, 0.0, 10.0, 0.0])]),
+        vec![(0.0, 0.0), (5.0, 3.0)],
+    );
     assert!(splits.is_empty(), "没有有效切点就不该产出切分结果");
 }
 
@@ -231,7 +260,9 @@ fn split_arc_by_angle() {
     let pieces = &splits[0].1;
     assert_eq!(pieces.len(), 2);
     assert!(near(pieces[0][3], 0.0) && near(pieces[0][4], std::f64::consts::FRAC_PI_2));
-    assert!(near(pieces[1][3], std::f64::consts::FRAC_PI_2) && near(pieces[1][4], std::f64::consts::PI));
+    assert!(
+        near(pieces[1][3], std::f64::consts::FRAC_PI_2) && near(pieces[1][4], std::f64::consts::PI)
+    );
 }
 
 #[test]
@@ -241,7 +272,10 @@ fn split_circle_needs_two_points_and_becomes_arcs() {
     assert!(splits.is_empty(), "单点切不开圆");
 
     // 两个点 → 两段弧，拼回去还是整圆
-    let splits = split(json!([circle(4, 0.0, 0.0, 2.0)]), vec![(2.0, 0.0), (0.0, 2.0)]);
+    let splits = split(
+        json!([circle(4, 0.0, 0.0, 2.0)]),
+        vec![(2.0, 0.0), (0.0, 2.0)],
+    );
     let pieces = &splits[0].1;
     assert_eq!(pieces.len(), 2);
     assert!(pieces.iter().all(|piece| piece.len() == 5));
@@ -252,7 +286,8 @@ fn split_circle_needs_two_points_and_becomes_arcs() {
         "points": [[2.0, 0.0], [0.0, 2.0]],
     })
     .to_string();
-    let value: Value = serde_json::from_str(&draft_geom::split_at_points_json(&input).unwrap()).unwrap();
+    let value: Value =
+        serde_json::from_str(&draft_geom::split_at_points_json(&input).unwrap()).unwrap();
     let kinds: Vec<&str> = value["splits"][0]["pieces"]
         .as_array()
         .unwrap()
@@ -260,8 +295,12 @@ fn split_circle_needs_two_points_and_becomes_arcs() {
         .map(|piece| piece["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, vec!["arc", "arc"]);
-    assert!(pieces.iter().any(|piece| near(piece[3], 0.0) && near(piece[4], std::f64::consts::FRAC_PI_2)));
-    assert!(pieces.iter().any(|piece| near(piece[3], std::f64::consts::FRAC_PI_2) && near(piece[4], 0.0)));
+    assert!(pieces
+        .iter()
+        .any(|piece| near(piece[3], 0.0) && near(piece[4], std::f64::consts::FRAC_PI_2)));
+    assert!(pieces
+        .iter()
+        .any(|piece| near(piece[3], std::f64::consts::FRAC_PI_2) && near(piece[4], 0.0)));
 }
 
 #[test]
@@ -294,8 +333,12 @@ fn split_respects_tolerance() {
         "tolerance": 0.1,
     })
     .to_string();
-    let value: Value = serde_json::from_str(&draft_geom::split_at_points_json(&input).unwrap()).unwrap();
-    assert!(value["splits"].as_array().unwrap().is_empty(), "0.2 超出 0.1 容差，不该切");
+    let value: Value =
+        serde_json::from_str(&draft_geom::split_at_points_json(&input).unwrap()).unwrap();
+    assert!(
+        value["splits"].as_array().unwrap().is_empty(),
+        "0.2 超出 0.1 容差，不该切"
+    );
 
     let input = json!({
         "entities": [line(1, [0.0, 0.0, 10.0, 0.0])],
@@ -303,7 +346,8 @@ fn split_respects_tolerance() {
         "tolerance": 0.3,
     })
     .to_string();
-    let value: Value = serde_json::from_str(&draft_geom::split_at_points_json(&input).unwrap()).unwrap();
+    let value: Value =
+        serde_json::from_str(&draft_geom::split_at_points_json(&input).unwrap()).unwrap();
     assert_eq!(value["splits"].as_array().unwrap().len(), 1);
 }
 
@@ -312,7 +356,10 @@ fn split_respects_tolerance() {
 #[test]
 fn intersect_then_split_turns_crossing_lines_into_four() {
     // 两条交叉线 → 1 个交点 → 每条各切成两段
-    let entities = json!([line(1, [0.0, 0.0, 10.0, 10.0]), line(2, [0.0, 10.0, 10.0, 0.0])]);
+    let entities = json!([
+        line(1, [0.0, 0.0, 10.0, 10.0]),
+        line(2, [0.0, 10.0, 10.0, 0.0])
+    ]);
     let (points, _, _) = intersect(entities.clone());
     assert_eq!(points.len(), 1);
 
@@ -387,7 +434,10 @@ fn extend_targets(targets: Value, boundaries: Value) -> Vec<(u32, Vec<Vec<f64>>)
 fn trim_outer_keeps_between_outermost_cuts() {
     let splits = trim_targets(
         json!([line(1, [0.0, 0.0, 20.0, 0.0])]),
-        json!([line(2, [5.0, -5.0, 5.0, 5.0]), line(3, [15.0, -5.0, 15.0, 5.0])]),
+        json!([
+            line(2, [5.0, -5.0, 5.0, 5.0]),
+            line(3, [15.0, -5.0, 15.0, 5.0])
+        ]),
     );
     assert_eq!(splits.len(), 1);
     assert_eq!(splits[0].0, 1);
@@ -415,7 +465,10 @@ fn trim_outer_skips_entities_with_fewer_than_two_cuts() {
 fn trim_outer_polyline_and_circle() {
     let splits = trim_targets(
         json!([polyline(1, vec![0.0, 0.0, 20.0, 0.0, 20.0, 10.0])]),
-        json!([line(2, [5.0, -5.0, 5.0, 5.0]), line(3, [15.0, -5.0, 15.0, 5.0])]),
+        json!([
+            line(2, [5.0, -5.0, 5.0, 5.0]),
+            line(3, [15.0, -5.0, 15.0, 5.0])
+        ]),
     );
     assert_eq!(splits.len(), 1);
     assert_eq!(splits[0].1, vec![vec![5.0, 0.0, 15.0, 0.0]]);
@@ -441,14 +494,20 @@ fn trim_outer_arc_trims_both_directions() {
     assert_eq!(splits.len(), 1);
     let points = &splits[0].1[0];
     assert!(near(points[3], std::f64::consts::FRAC_PI_4), "起点收到 45°");
-    assert!(near(points[4], 3.0 * std::f64::consts::FRAC_PI_4), "终点收到 135°");
+    assert!(
+        near(points[4], 3.0 * std::f64::consts::FRAC_PI_4),
+        "终点收到 135°"
+    );
 }
 
 #[test]
 fn extend_ends_both_directions() {
     let splits = extend_targets(
         json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
-        json!([line(2, [0.0, -5.0, 0.0, 5.0]), line(3, [20.0, -5.0, 20.0, 5.0])]),
+        json!([
+            line(2, [0.0, -5.0, 0.0, 5.0]),
+            line(3, [20.0, -5.0, 20.0, 5.0])
+        ]),
     );
     assert_eq!(splits.len(), 1);
     assert_eq!(splits[0].1, vec![vec![0.0, 0.0, 20.0, 0.0]]);
@@ -461,15 +520,16 @@ fn extend_ends_only_extends_ends_with_boundaries() {
         json!([line(3, [20.0, -5.0, 20.0, 5.0])]),
     );
     assert_eq!(splits.len(), 1);
-    assert_eq!(splits[0].1, vec![vec![5.0, 0.0, 20.0, 0.0]], "起点没有边界就保持不动");
+    assert_eq!(
+        splits[0].1,
+        vec![vec![5.0, 0.0, 20.0, 0.0]],
+        "起点没有边界就保持不动"
+    );
 }
 
 #[test]
 fn extend_ends_skips_without_boundaries_and_circles() {
-    let splits = extend_targets(
-        json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
-        json!([]),
-    );
+    let splits = extend_targets(json!([line(1, [5.0, 0.0, 15.0, 0.0])]), json!([]));
     assert!(splits.is_empty());
 
     let splits = extend_targets(
@@ -483,25 +543,37 @@ fn extend_ends_skips_without_boundaries_and_circles() {
 fn extend_ends_polyline_and_arc() {
     let splits = extend_targets(
         json!([polyline(1, vec![5.0, 0.0, 15.0, 0.0])]),
-        json!([line(2, [0.0, -5.0, 0.0, 5.0]), line(3, [20.0, -5.0, 20.0, 5.0])]),
+        json!([
+            line(2, [0.0, -5.0, 0.0, 5.0]),
+            line(3, [20.0, -5.0, 20.0, 5.0])
+        ]),
     );
     assert_eq!(splits[0].1, vec![vec![0.0, 0.0, 20.0, 0.0]]);
 
     // 四分之一弧：两端各延伸到圆与坐标轴的交点（270° 与 180°）
     let splits = extend_targets(
         json!([arc(1, 0.0, 0.0, 5.0, 0.0, std::f64::consts::FRAC_PI_2)]),
-        json!([line(2, [0.0, -10.0, 0.0, 10.0]), line(3, [-10.0, 0.0, 10.0, 0.0])]),
+        json!([
+            line(2, [0.0, -10.0, 0.0, 10.0]),
+            line(3, [-10.0, 0.0, 10.0, 0.0])
+        ]),
     );
     assert_eq!(splits.len(), 1);
     let points = &splits[0].1[0];
-    assert!(near(points[3], 3.0 * std::f64::consts::FRAC_PI_2), "起点延到 270°");
+    assert!(
+        near(points[3], 3.0 * std::f64::consts::FRAC_PI_2),
+        "起点延到 270°"
+    );
     assert!(near(points[4], std::f64::consts::PI), "终点延到 180°");
 }
 
 #[test]
 fn batch_operations_keep_other_entities_untouched() {
     // 边界只是"尺子"：批量修剪/延伸不应该改动它们
-    let boundaries = json!([line(2, [5.0, -5.0, 5.0, 5.0]), line(3, [15.0, -5.0, 15.0, 5.0])]);
+    let boundaries = json!([
+        line(2, [5.0, -5.0, 5.0, 5.0]),
+        line(3, [15.0, -5.0, 15.0, 5.0])
+    ]);
     let splits = trim_targets(json!([line(1, [0.0, 0.0, 20.0, 0.0])]), boundaries.clone());
     assert_eq!(splits.len(), 1);
     assert!(splits.iter().all(|(id, _)| *id != 2 && *id != 3));
@@ -509,7 +581,10 @@ fn batch_operations_keep_other_entities_untouched() {
     // 延伸用的边界要在线段两端之外（5/15 正好是端点，射线从端点出发时 t=0 不算）
     let splits = extend_targets(
         json!([line(1, [5.0, 0.0, 15.0, 0.0])]),
-        json!([line(2, [0.0, -5.0, 0.0, 5.0]), line(3, [20.0, -5.0, 20.0, 5.0])]),
+        json!([
+            line(2, [0.0, -5.0, 0.0, 5.0]),
+            line(3, [20.0, -5.0, 20.0, 5.0])
+        ]),
     );
     assert_eq!(splits.len(), 1);
     assert!(splits.iter().all(|(id, _)| *id != 2 && *id != 3));
@@ -527,7 +602,8 @@ fn break_at_intersections_matches_two_step() {
     ]);
 
     let combined: Value = serde_json::from_str(
-        &draft_geom::break_at_intersections_json(&json!({ "entities": entities }).to_string()).unwrap(),
+        &draft_geom::break_at_intersections_json(&json!({ "entities": entities }).to_string())
+            .unwrap(),
     )
     .unwrap();
 
@@ -549,7 +625,10 @@ fn break_at_intersections_matches_two_step() {
     )
     .unwrap();
 
-    assert_eq!(combined["splits"], two_step["splits"], "组合命令必须与两步等价");
+    assert_eq!(
+        combined["splits"], two_step["splits"],
+        "组合命令必须与两步等价"
+    );
     assert_eq!(
         combined["intersections"].as_u64().unwrap() as usize,
         hits["points"].as_array().unwrap().len()
@@ -565,13 +644,16 @@ fn break_at_intersections_dedupes_shared_points() {
         line(3, [-5.0, -5.0, 5.0, 5.0]),
     ]);
     let output: Value = serde_json::from_str(
-        &draft_geom::break_at_intersections_json(&json!({ "entities": entities }).to_string()).unwrap(),
+        &draft_geom::break_at_intersections_json(&json!({ "entities": entities }).to_string())
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(output["intersections"], 1, "同一交点只算一次");
     let splits = output["splits"].as_array().unwrap();
     assert_eq!(splits.len(), 3, "三条线都在交点处被切开");
-    assert!(splits.iter().all(|split| split["pieces"].as_array().unwrap().len() == 2));
+    assert!(splits
+        .iter()
+        .all(|split| split["pieces"].as_array().unwrap().len() == 2));
 }
 
 // ───────────────────── 列式二进制通道 ─────────────────────

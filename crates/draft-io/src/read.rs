@@ -832,7 +832,7 @@ where
             filter
                 .iter()
                 .map(String::as_str)
-                .filter(|name| !file_layers.iter().any(|candidate| *candidate == *name))
+                .filter(|name| !file_layers.contains(name))
                 .collect()
         })
         .unwrap_or_default();
@@ -1130,9 +1130,10 @@ where
     if block_mode == BlockMode::All && !truncated {
         'blocks: for record in &block_defs {
             // `--block-names`：只输出指定块定义（大小写不敏感）。
-            let selected = options.block_names.as_ref().map_or(true, |names| {
-                block_name_selected(names, record.name.as_str())
-            });
+            let selected = options
+                .block_names
+                .as_ref()
+                .is_none_or(|names| block_name_selected(names, record.name.as_str()));
             if !selected {
                 continue;
             }
@@ -1774,12 +1775,10 @@ fn mtext_plain_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if matches!(chars.peek(), Some('P') | Some('p')) {
-                chars.next();
-                out.push('\n');
-                continue;
-            }
+        if ch == '\\' && matches!(chars.peek(), Some('P') | Some('p')) {
+            chars.next();
+            out.push('\n');
+            continue;
         }
         out.push(ch);
     }

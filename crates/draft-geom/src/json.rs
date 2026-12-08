@@ -14,7 +14,6 @@ use crate::geom::split::split_entity;
 use crate::geom::trim::trim_outer_piece;
 use crate::geom::vec::{BBox, Vec2};
 
-
 // ───────────────────────────── 求交：批量入口 ─────────────────────────────
 
 #[derive(Deserialize)]
@@ -140,7 +139,7 @@ pub fn split_at_points_json(input: &str) -> Result<String, String> {
 }
 
 /// 切点按 x 排序（切分时用二分缩小范围）。
-fn sort_cuts(cuts: &mut Vec<Vec2>) {
+fn sort_cuts(cuts: &mut [Vec2]) {
     cuts.sort_by(|left, right| left.x.total_cmp(&right.x));
 }
 
@@ -369,11 +368,7 @@ pub fn break_entities(entities: &[EntityIn]) -> BreakOutput {
             &right_item.primitives,
         ));
     }
-    cuts.sort_by(|left, right| {
-        left.x
-            .total_cmp(&right.x)
-            .then(left.y.total_cmp(&right.y))
-    });
+    cuts.sort_by(|left, right| left.x.total_cmp(&right.x).then(left.y.total_cmp(&right.y)));
     cuts.dedup_by(|left, right| left.distance_to(*right) <= POINT_EPS);
     let intersections = cuts.len();
 

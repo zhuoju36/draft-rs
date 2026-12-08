@@ -142,7 +142,9 @@ impl Writer {
     }
 }
 
-fn collect_layers<'a>(layers: impl Iterator<Item = &'a str>) -> (Vec<&'a str>, HashMap<&'a str, u32>) {
+fn collect_layers<'a>(
+    layers: impl Iterator<Item = &'a str>,
+) -> (Vec<&'a str>, HashMap<&'a str, u32>) {
     let mut table: Vec<&'a str> = Vec::new();
     let mut index: HashMap<&'a str, u32> = HashMap::new();
     for layer in layers {
@@ -333,7 +335,11 @@ pub fn decode_break(bytes: &[u8]) -> Result<BreakOutput, String> {
         records.push((kind, layer, start, count, id));
     }
 
-    let max_coord = records.iter().map(|(_, _, start, count, _)| start + count).max().unwrap_or(0);
+    let max_coord = records
+        .iter()
+        .map(|(_, _, start, count, _)| start + count)
+        .max()
+        .unwrap_or(0);
     let mut coords = Vec::with_capacity(max_coord);
     for _ in 0..max_coord {
         coords.push(reader.f64()?);
@@ -352,8 +358,11 @@ pub fn decode_break(bytes: &[u8]) -> Result<BreakOutput, String> {
             let (kind, layer, start, count, id) = records[cursor];
             cursor += 1;
             pieces.push(PieceOut {
-                kind: kind_name(kind as u8).to_string(),
-                layer: layers.get(layer).cloned().unwrap_or_else(|| "0".to_string()),
+                kind: kind_name(kind).to_string(),
+                layer: layers
+                    .get(layer)
+                    .cloned()
+                    .unwrap_or_else(|| "0".to_string()),
                 points: coords[start..start + count].to_vec(),
                 id: (id != 0).then_some(id),
             });
@@ -457,7 +466,11 @@ pub fn decode_splits(bytes: &[u8]) -> Result<SplitOutput, String> {
         records.push((kind, layer, start, count, id));
     }
 
-    let max_coord = records.iter().map(|(_, _, start, count, _)| start + count).max().unwrap_or(0);
+    let max_coord = records
+        .iter()
+        .map(|(_, _, start, count, _)| start + count)
+        .max()
+        .unwrap_or(0);
     let mut coords = Vec::with_capacity(max_coord);
     for _ in 0..max_coord {
         coords.push(reader.f64()?);
@@ -476,8 +489,11 @@ pub fn decode_splits(bytes: &[u8]) -> Result<SplitOutput, String> {
             let (kind, layer, start, count, id) = records[cursor];
             cursor += 1;
             pieces.push(PieceOut {
-                kind: kind_name(kind as u8).to_string(),
-                layer: layers.get(layer).cloned().unwrap_or_else(|| "0".to_string()),
+                kind: kind_name(kind).to_string(),
+                layer: layers
+                    .get(layer)
+                    .cloned()
+                    .unwrap_or_else(|| "0".to_string()),
                 points: coords[start..start + count].to_vec(),
                 id: (id != 0).then_some(id),
             });
@@ -512,7 +528,10 @@ mod tests {
         let decoded = decode_entities(&bytes).unwrap();
         assert_eq!(decoded.len(), entities.len());
         for (left, right) in decoded.iter().zip(entities.iter()) {
-            assert_eq!((left.id, &left.kind, &left.layer), (right.id, &right.kind, &right.layer));
+            assert_eq!(
+                (left.id, &left.kind, &left.layer),
+                (right.id, &right.kind, &right.layer)
+            );
             assert_eq!(left.points, right.points);
         }
     }

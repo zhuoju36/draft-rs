@@ -5,7 +5,6 @@ use crate::geom::entity::{Prepared, Prim};
 use crate::geom::index::{ray_intersects_bbox, BoundaryIndex};
 use crate::geom::vec::{arc_offset, arc_span, lerp, Vec2};
 
-
 // ───────────────────────────── 求交 ─────────────────────────────
 
 /// 线段 × 线段。
@@ -81,7 +80,10 @@ pub fn segment_circle(a: Vec2, b: Vec2, center: Vec2, radius: f64) -> Vec<Vec2> 
             continue;
         }
         let point = lerp(a, b, raw.clamp(0.0, 1.0));
-        if !out.iter().any(|existing: &Vec2| existing.distance_to(point) <= POINT_EPS) {
+        if !out
+            .iter()
+            .any(|existing: &Vec2| existing.distance_to(point) <= POINT_EPS)
+        {
             out.push(point);
         }
     }
@@ -109,17 +111,16 @@ pub fn circle_circle(c1: Vec2, r1: f64, c2: Vec2, r2: f64) -> Vec<Vec2> {
     }
     let ox = -dy / d * h;
     let oy = dx / d * h;
-    vec![
-        Vec2::new(mx + ox, my + oy),
-        Vec2::new(mx - ox, my - oy),
-    ]
+    vec![Vec2::new(mx + ox, my + oy), Vec2::new(mx - ox, my - oy)]
 }
 
 /// 点是否落在圆/弧基元上（弧还要在角度区间内）。
 pub fn point_on_curve(curve: &Prim, point: Vec2) -> bool {
     match curve {
         Prim::Circle { .. } => true,
-        Prim::Arc { center, start, end, .. } => {
+        Prim::Arc {
+            center, start, end, ..
+        } => {
             let angle = (point.y - center.y).atan2(point.x - center.x);
             let span = arc_span(*start, *end);
             let offset = arc_offset(angle, *start);
@@ -140,21 +141,35 @@ pub fn primitive_intersections(left: &Prim, right: &Prim) -> Vec<Vec2> {
         (Prim::Circle { center, radius }, Prim::Segment { a, b }) => {
             segment_circle(*a, *b, *center, *radius)
         }
-        (Prim::Segment { a, b }, Prim::Arc { center, radius, start, end }) => {
-            segment_circle(*a, *b, *center, *radius)
-                .into_iter()
-                .filter(|point| {
-                    let arc = Prim::Arc {
-                        center: *center,
-                        radius: *radius,
-                        start: *start,
-                        end: *end,
-                    };
-                    point_on_curve(&arc, *point)
-                })
-                .collect()
-        }
-        (Prim::Arc { center, radius, start, end }, Prim::Segment { a, b }) => {
+        (
+            Prim::Segment { a, b },
+            Prim::Arc {
+                center,
+                radius,
+                start,
+                end,
+            },
+        ) => segment_circle(*a, *b, *center, *radius)
+            .into_iter()
+            .filter(|point| {
+                let arc = Prim::Arc {
+                    center: *center,
+                    radius: *radius,
+                    start: *start,
+                    end: *end,
+                };
+                point_on_curve(&arc, *point)
+            })
+            .collect(),
+        (
+            Prim::Arc {
+                center,
+                radius,
+                start,
+                end,
+            },
+            Prim::Segment { a, b },
+        ) => {
             let arc = Prim::Arc {
                 center: *center,
                 radius: *radius,
@@ -167,8 +182,14 @@ pub fn primitive_intersections(left: &Prim, right: &Prim) -> Vec<Vec2> {
                 .collect()
         }
         (
-            Prim::Circle { center: c1, radius: r1 },
-            Prim::Circle { center: c2, radius: r2 },
+            Prim::Circle {
+                center: c1,
+                radius: r1,
+            },
+            Prim::Circle {
+                center: c2,
+                radius: r2,
+            },
         ) => circle_circle(*c1, *r1, *c2, *r2),
         (Prim::Circle { center, radius }, arc @ Prim::Arc { .. })
         | (arc @ Prim::Arc { .. }, Prim::Circle { center, radius }) => {
@@ -186,8 +207,18 @@ pub fn primitive_intersections(left: &Prim, right: &Prim) -> Vec<Vec2> {
                 .collect()
         }
         (
-            Prim::Arc { center: c1, radius: r1, start: s1, end: e1 },
-            Prim::Arc { center: c2, radius: r2, start: s2, end: e2 },
+            Prim::Arc {
+                center: c1,
+                radius: r1,
+                start: s1,
+                end: e1,
+            },
+            Prim::Arc {
+                center: c2,
+                radius: r2,
+                start: s2,
+                end: e2,
+            },
         ) => {
             let left = Prim::Arc {
                 center: *c1,
@@ -215,7 +246,10 @@ pub fn primitives_intersections(left: &[Prim], right: &[Prim]) -> Vec<Vec2> {
     for pa in left {
         for pb in right {
             for point in primitive_intersections(pa, pb) {
-                if !out.iter().any(|existing| existing.distance_to(point) <= POINT_EPS) {
+                if !out
+                    .iter()
+                    .any(|existing| existing.distance_to(point) <= POINT_EPS)
+                {
                     out.push(point);
                 }
             }
@@ -251,7 +285,10 @@ pub fn ray_hits(origin: Vec2, direction: Vec2, primitive: &Prim) -> Vec<(f64, Ve
             if t <= 1e-9 || u < -1e-9 || u > 1.0 + 1e-9 {
                 return Vec::new();
             }
-            vec![(t, Vec2::new(origin.x + t * direction.x, origin.y + t * direction.y))]
+            vec![(
+                t,
+                Vec2::new(origin.x + t * direction.x, origin.y + t * direction.y),
+            )]
         }
         Prim::Circle { center, radius } | Prim::Arc { center, radius, .. } => {
             let fx = origin.x - center.x;
@@ -304,7 +341,7 @@ pub fn nearest_ray_hit(
         }
         for primitive in &boundary.primitives {
             for (t, point) in ray_hits(origin, direction, primitive) {
-                if best.map_or(true, |(best_t, _)| t < best_t) {
+                if best.is_none_or(|(best_t, _)| t < best_t) {
                     best = Some((t, point));
                 }
             }

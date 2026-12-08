@@ -327,7 +327,7 @@ fn point_at(entity: &InEntity<'_>, index: usize) -> (f64, f64, f64) {
 
 /// 往图层表里补一个名字（保持输入顺序，重复不追加）。
 fn push_layer<'a>(name: &'a str, names: &mut Vec<&'a str>) {
-    if !names.iter().any(|existing| *existing == name) {
+    if !names.contains(&name) {
         names.push(name);
     }
 }
@@ -976,7 +976,7 @@ fn build_entity(
             EntityType::LwPolyline(polyline)
         }
         "polyline3d" => {
-            if entity.points3d.len() < 6 || entity.points3d.len() % 3 != 0 {
+            if entity.points3d.len() < 6 || !entity.points3d.len().is_multiple_of(3) {
                 return Err(format!(
                     "第 {index} 个图元（polyline3d）坐标不足：需要至少 6 个分量（两个三维点）"
                 ));

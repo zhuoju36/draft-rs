@@ -2,10 +2,7 @@
 
 use crate::constants::{PARAM_EPS, TWO_PI};
 use crate::geom::entity::{vertex_at, vertex_count, EntityIn};
-use crate::geom::vec::{
-    arc_offset, arc_span, lerp, normalize_angle, project_on_segment, Vec2,
-};
-
+use crate::geom::vec::{arc_offset, arc_span, lerp, normalize_angle, project_on_segment, Vec2};
 
 /// 多段线全局参数 u 处的点：`u = 段号 + 段内参数`。
 pub fn point_at_param(points: &[f64], u: f64) -> Vec2 {
@@ -19,7 +16,11 @@ pub fn point_at_param(points: &[f64], u: f64) -> Vec2 {
     let segment = u.floor();
     let local = u - segment;
     let index = segment as usize;
-    lerp(vertex_at(points, index), vertex_at(points, index + 1), local)
+    lerp(
+        vertex_at(points, index),
+        vertex_at(points, index + 1),
+        local,
+    )
 }
 
 /// 截取多段线 [uFrom, uTo] 的一段；端点落在段中间时插值补点。
@@ -56,7 +57,7 @@ pub fn locate_on_polyline(points: &[f64], point: Vec2) -> Option<(f64, f64)> {
         let a = Vec2::new(points[index], points[index + 1]);
         let b = Vec2::new(points[index + 2], points[index + 3]);
         let (t, _, distance) = project_on_segment(point, a, b);
-        if best.map_or(true, |(_, best_distance)| distance < best_distance) {
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
             best = Some((index as f64 / 2.0 + t, distance));
         }
         index += 2;
