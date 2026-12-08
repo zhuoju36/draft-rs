@@ -155,11 +155,19 @@ fn main() {
 
     println!("\n── 批量修剪：targets = boundaries = N ──");
     for count in [200usize, 500, 1000] {
-        bench_batch(&format!("修剪 {count}"), draft_geom::trim_outer_json, &parallel_scene(count));
+        bench_batch(
+            &format!("修剪 {count}"),
+            draft_geom::trim_outer_json,
+            &parallel_scene(count),
+        );
     }
 
     println!("\n── 批量延伸：targets = boundaries = N ──");
     for count in [200usize, 500, 1000] {
-        bench_batch(&format!("延伸 {count}"), draft_geom::extend_ends_json, &parallel_scene(count));
+        bench_batch(
+            &format!("延伸 {count}"),
+            draft_geom::extend_ends_json,
+            &parallel_scene(count),
+        );
     }
 }

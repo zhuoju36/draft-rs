@@ -29,6 +29,11 @@ pub use json::{
     break_at_intersections_json, extend_ends_json, intersections_json, split_at_points_json,
     trim_outer_json,
 };
-pub use parcel::{decode_break, decode_entities, decode_splits, encode_break, encode_entities, encode_splits};
-pub use scene::{create as scene_create, drop as scene_drop, break_at_intersections as scene_break_at_intersections, extend_ends as scene_extend_ends, trim_outer as scene_trim_outer};
+pub use parcel::{
+    decode_break, decode_entities, decode_splits, encode_break, encode_entities, encode_splits,
+};
+pub use scene::{
+    break_at_intersections as scene_break_at_intersections, create as scene_create,
+    drop as scene_drop, extend_ends as scene_extend_ends, trim_outer as scene_trim_outer,
+};
 pub use wasm::*;

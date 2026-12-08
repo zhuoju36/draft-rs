@@ -1,9 +1,10 @@
 //! 批量修剪：剪掉两端伸出边界的部分。
 
 use crate::geom::entity::EntityIn;
-use crate::geom::split::{arc_cut_offsets, polyline_cut_params, segment_cut_params, slice_polyline};
+use crate::geom::split::{
+    arc_cut_offsets, polyline_cut_params, segment_cut_params, slice_polyline,
+};
 use crate::geom::vec::{lerp, normalize_angle, Vec2};
-
 
 /// 剪掉两端伸出边界的部分：只保留**最外侧两个交点之间**的那一段。
 pub fn trim_outer_piece(entity: &EntityIn, points: &[Vec2], tolerance: f64) -> Option<Vec<f64>> {

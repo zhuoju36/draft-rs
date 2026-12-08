@@ -6,20 +6,33 @@ use crate::geom::index::BoundaryIndex;
 use crate::geom::intersect::{nearest_ray_hit, primitive_intersections};
 use crate::geom::vec::{arc_offset, arc_span, normalize_angle, Vec2};
 
-
 /// 线段两端各自延伸到最近的边界（没有边界的端保持不动）。
-pub fn extend_line_ends(p: &[f64], boundaries: &[Prepared], index: &BoundaryIndex) -> Option<Vec<f64>> {
+pub fn extend_line_ends(
+    p: &[f64],
+    boundaries: &[Prepared],
+    index: &BoundaryIndex,
+) -> Option<Vec<f64>> {
     let start = Vec2::new(p[0], p[1]);
     let end = Vec2::new(p[2], p[3]);
     let mut new_start = start;
     let mut new_end = end;
     let mut changed = false;
 
-    if let Some(hit) = nearest_ray_hit(start, Vec2::new(start.x - end.x, start.y - end.y), boundaries, index) {
+    if let Some(hit) = nearest_ray_hit(
+        start,
+        Vec2::new(start.x - end.x, start.y - end.y),
+        boundaries,
+        index,
+    ) {
         new_start = hit;
         changed = true;
     }
-    if let Some(hit) = nearest_ray_hit(end, Vec2::new(end.x - start.x, end.y - start.y), boundaries, index) {
+    if let Some(hit) = nearest_ray_hit(
+        end,
+        Vec2::new(end.x - start.x, end.y - start.y),
+        boundaries,
+        index,
+    ) {
         new_end = hit;
         changed = true;
     }
@@ -28,7 +41,11 @@ pub fn extend_line_ends(p: &[f64], boundaries: &[Prepared], index: &BoundaryInde
 }
 
 /// 多段线两端沿首/末段方向延伸。
-pub fn extend_polyline_ends(p: &[f64], boundaries: &[Prepared], index: &BoundaryIndex) -> Option<Vec<f64>> {
+pub fn extend_polyline_ends(
+    p: &[f64],
+    boundaries: &[Prepared],
+    index: &BoundaryIndex,
+) -> Option<Vec<f64>> {
     let count = vertex_count(p);
     if count < 2 {
         return None;
@@ -40,7 +57,12 @@ pub fn extend_polyline_ends(p: &[f64], boundaries: &[Prepared], index: &Boundary
 
     let mut points = p.to_vec();
     let mut changed = false;
-    if let Some(hit) = nearest_ray_hit(first, Vec2::new(first.x - second.x, first.y - second.y), boundaries, index) {
+    if let Some(hit) = nearest_ray_hit(
+        first,
+        Vec2::new(first.x - second.x, first.y - second.y),
+        boundaries,
+        index,
+    ) {
         points[0] = hit.x;
         points[1] = hit.y;
         changed = true;
@@ -60,7 +82,11 @@ pub fn extend_polyline_ends(p: &[f64], boundaries: &[Prepared], index: &Boundary
 }
 
 /// 圆弧两端沿同一个圆延伸：补集 `(span, 2π)` 里离两端最近的交点。
-pub fn extend_arc_ends(p: &[f64], boundaries: &[Prepared], _index: &BoundaryIndex) -> Option<Vec<f64>> {
+pub fn extend_arc_ends(
+    p: &[f64],
+    boundaries: &[Prepared],
+    _index: &BoundaryIndex,
+) -> Option<Vec<f64>> {
     let center = Vec2::new(p[0], p[1]);
     let radius = p[2];
     let start = p[3];

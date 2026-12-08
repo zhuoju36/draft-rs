@@ -4,7 +4,6 @@ use serde::Deserialize;
 
 use crate::geom::vec::{BBox, Vec2};
 
-
 /// 输入图元：扁平表示 + id（输出要指回原图元，所以必须有 id）。
 #[derive(Deserialize, Clone)]
 pub struct EntityIn {
@@ -20,9 +19,20 @@ pub struct EntityIn {
 /// 求交用的基元：线段 / 圆 / 弧。
 #[derive(Clone, Copy, Debug)]
 pub enum Prim {
-    Segment { a: Vec2, b: Vec2 },
-    Circle { center: Vec2, radius: f64 },
-    Arc { center: Vec2, radius: f64, start: f64, end: f64 },
+    Segment {
+        a: Vec2,
+        b: Vec2,
+    },
+    Circle {
+        center: Vec2,
+        radius: f64,
+    },
+    Arc {
+        center: Vec2,
+        radius: f64,
+        start: f64,
+        end: f64,
+    },
 }
 
 // ───────────────────────────── 图元 → 基元 ─────────────────────────────

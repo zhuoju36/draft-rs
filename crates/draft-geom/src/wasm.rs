@@ -8,7 +8,6 @@ use crate::json::{
 };
 use crate::parcel::{decode_entities, encode_break};
 
-
 // ───────────────────────────── wasm 入口 ─────────────────────────────
 
 /// wasm：批量求交。
@@ -75,8 +74,7 @@ pub fn scene_trim_outer(
     target_ids: &[u32],
     boundary_ids: &[u32],
 ) -> Result<Vec<u8>, JsError> {
-    crate::scene::trim_outer(handle, target_ids, boundary_ids)
-        .map_err(|error| JsError::new(&error))
+    crate::scene::trim_outer(handle, target_ids, boundary_ids).map_err(|error| JsError::new(&error))
 }
 
 /// wasm：在场景上批量延伸（返回 DGS1）。

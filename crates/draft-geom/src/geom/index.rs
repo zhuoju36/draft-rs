@@ -145,15 +145,29 @@ impl Sweep {
 ///
 /// 延伸用：射线是无限长的，不能像图元那样按包围盒两两比较，
 /// 但可以先判断"射线是否穿过这个盒子"，再决定要不要精确求交。
-pub fn ray_intersects_bbox(origin: crate::geom::vec::Vec2, direction: crate::geom::vec::Vec2, bbox: &BBox) -> bool {
+pub fn ray_intersects_bbox(
+    origin: crate::geom::vec::Vec2,
+    direction: crate::geom::vec::Vec2,
+    bbox: &BBox,
+) -> bool {
     let mut t_min = f64::NEG_INFINITY;
     let mut t_max = f64::INFINITY;
 
     for axis in 0..2 {
         let (o, d, low, high) = if axis == 0 {
-            (origin.x, direction.x, bbox.min_x - POINT_EPS, bbox.max_x + POINT_EPS)
+            (
+                origin.x,
+                direction.x,
+                bbox.min_x - POINT_EPS,
+                bbox.max_x + POINT_EPS,
+            )
         } else {
-            (origin.y, direction.y, bbox.min_y - POINT_EPS, bbox.max_y + POINT_EPS)
+            (
+                origin.y,
+                direction.y,
+                bbox.min_y - POINT_EPS,
+                bbox.max_y + POINT_EPS,
+            )
         };
         if d.abs() < 1e-12 {
             if o < low || o > high {
@@ -204,7 +218,11 @@ impl BoundaryIndex {
     /// 射线是无限长的，但边界都在 `union` 里：从起点到 union 最远角的距离
     /// 就是"必须扫到多远"。把这段距离做成包围盒再查索引，
     /// 轴线方向的射线盒子退化成一条线，候选立刻就少下来。
-    pub fn candidates(&self, origin: crate::geom::vec::Vec2, direction: crate::geom::vec::Vec2) -> Vec<usize> {
+    pub fn candidates(
+        &self,
+        origin: crate::geom::vec::Vec2,
+        direction: crate::geom::vec::Vec2,
+    ) -> Vec<usize> {
         let length = direction.x.hypot(direction.y);
         if length < 1e-12 {
             return Vec::new();
@@ -237,7 +255,9 @@ mod tests {
 
     /// 简单的确定性伪随机（避免引入 rand 依赖）。
     fn random(seed: &mut u64) -> f64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((*seed >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
@@ -294,11 +314,16 @@ mod tests {
             for target in &boxes {
                 let mut found = index.candidates(
                     crate::geom::vec::Vec2::new(target.min_x, target.min_y),
-                    crate::geom::vec::Vec2::new(target.max_x - target.min_x, target.max_y - target.min_y),
+                    crate::geom::vec::Vec2::new(
+                        target.max_x - target.min_x,
+                        target.max_y - target.min_y,
+                    ),
                 );
                 found.sort_unstable();
                 // 射线盒覆盖了目标对角线，目标自身必在候选里
-                assert!(found.contains(&boxes.iter().position(|b| b.min_x == target.min_x).unwrap()));
+                assert!(
+                    found.contains(&boxes.iter().position(|b| b.min_x == target.min_x).unwrap())
+                );
             }
         }
     }
