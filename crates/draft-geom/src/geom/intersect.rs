@@ -341,7 +341,7 @@ pub fn nearest_ray_hit(
         }
         for primitive in &boundary.primitives {
             for (t, point) in ray_hits(origin, direction, primitive) {
-                if best.map_or(true, |(best_t, _)| t < best_t) {
+                if best.is_none_or(|(best_t, _)| t < best_t) {
                     best = Some((t, point));
                 }
             }

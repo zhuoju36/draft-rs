@@ -57,7 +57,7 @@ pub fn locate_on_polyline(points: &[f64], point: Vec2) -> Option<(f64, f64)> {
         let a = Vec2::new(points[index], points[index + 1]);
         let b = Vec2::new(points[index + 2], points[index + 3]);
         let (t, _, distance) = project_on_segment(point, a, b);
-        if best.map_or(true, |(_, best_distance)| distance < best_distance) {
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
             best = Some((index as f64 / 2.0 + t, distance));
         }
         index += 2;
