@@ -22,12 +22,39 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      # 与 fem-rs / geom-rs 对齐：格式与 lint 是门禁，不是事后清理。
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run workspace tests
         run: cargo test --workspace
+
+  msrv:
+    # rust-version = 1.100 是"钉在当前 stable"的有意选择（去掉维护低版本承诺）；
+    # 这个 job 保证该声称被真实编译验证，而不是只写在 Cargo.toml 里。
+    name: MSRV (1.100)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.100
+        uses: dtolnay/rust-toolchain@1.100
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check on minimum supported Rust
+        run: cargo check --workspace --all-targets
 
   wasm-build:
     name: Build & verify Node.js WASM
